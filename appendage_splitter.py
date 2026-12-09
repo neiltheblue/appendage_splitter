@@ -1,10 +1,10 @@
 bl_info = {
     "name": "Appendage Splitter",
     "author": "AI Assistant",
-    "version": (1, 5),
+    "version": (1, 6),
     "blender": (3, 0, 0),
     "location": "View3D > Sidebar (N) > Appendage Splitter",
-    "description": "Splits STL meshes, carves overlapping appendages via Boolean cuts, repairs non-manifold geometry, and exports individual STLs",
+    "description": "Splits STL meshes, carves overlapping appendages via Boolean cuts, repairs/remeshes non-manifold geometry, and exports individual STLs",
     "category": "Object",
 }
 
@@ -15,7 +15,6 @@ import bpy
 import bmesh
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
-
 
 # ==============================================================================
 # HELPER FUNCTIONS
@@ -36,7 +35,6 @@ def get_world_bvh(obj, depsgraph):
     eval_obj.to_mesh_clear()
     return bvh
 
-
 def is_point_inside_bvh(point, bvh):
     """Uses raycasting to check if a 3D world point is completely inside a closed BVHTree."""
     direction = Vector((1.0, 0.0, 0.0))
@@ -51,7 +49,6 @@ def is_point_inside_bvh(point, bvh):
         origin = hit_loc + direction * 1e-4
 
     return (intersections % 2) == 1
-
 
 def check_mesh_overlap(obj, obj_bvh, target, target_bvh):
     """Checks surface intersection first, then checks if one mesh is completely inside the other."""
@@ -70,11 +67,9 @@ def check_mesh_overlap(obj, obj_bvh, target, target_bvh):
 
     return False
 
-
 def filter_mesh_objects(self, obj):
     """Filters object picker dropdowns to only show Mesh objects."""
     return obj.type == 'MESH'
-
 
 def get_or_create_collection(col_name):
     """Gets an existing collection by name or creates and links it to the scene root."""
@@ -89,14 +84,12 @@ def get_or_create_collection(col_name):
         bpy.context.scene.collection.children.link(col)
     return col
 
-
 def move_object_to_collection(obj, target_col):
     """Unlinks an object from all current collections and links it exclusively to target_col."""
     for c in list(obj.users_collection):
         c.objects.unlink(obj)
     if obj.name not in target_col.objects:
         target_col.objects.link(obj)
-
 
 def move_object_to_scene_root(obj):
     """Unlinks an object from all collections and links it to the root Scene Collection."""
@@ -106,14 +99,12 @@ def move_object_to_scene_root(obj):
     if obj.name not in root_col.objects:
         root_col.objects.link(obj)
 
-
 def remove_empty_collections(col):
     """Recursively removes empty child collections and the collection itself if empty."""
     for child in list(col.children):
         remove_empty_collections(child)
     if len(col.objects) == 0 and len(col.children) == 0:
         bpy.data.collections.remove(col)
-
 
 def frame_viewport_75(context, use_selected=False):
     """Frames either the entire scene or selected objects so they occupy ~75% of the active 3D Viewport."""
@@ -130,24 +121,24 @@ def frame_viewport_75(context, use_selected=False):
                 space.region_3d.view_distance *= (1.0 / 0.75)
                 break
 
-
 def update_ui_progress(context, wm, message, step_fraction):
     """Updates both the panel status message and the Blender cursor progress bar."""
     context.scene.appendage_status_msg = message
     wm.progress_update(step_fraction)
     bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP', iterations=1)
 
-
 def sanitize_filename(name):
     """Sanitizes an object name into a safe cross-platform filename."""
     cleaned = re.sub(r'[\\/*?:"<>|]+', "_", name).strip()
     return cleaned or "mesh_object"
 
-
-def count_non_manifold_edges(bm):
-    """Counts edges in a BMesh that are non-manifold (wire, boundary, or >2 faces)."""
-    return sum(1 for e in bm.edges if not e.is_manifold)
-
+def count_non_manifold_edges_in_mesh(mesh_data):
+    """Counts non-manifold edges directly from a Mesh datablock."""
+    bm = bmesh.new()
+    bm.from_mesh(mesh_data)
+    count = sum(1 for e in bm.edges if not e.is_manifold)
+    bm.free()
+    return count
 
 def repair_bmesh_safe(bm):
     """
@@ -217,6 +208,22 @@ def repair_bmesh_safe(bm):
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
     bm.normal_update()
 
+def apply_voxel_remesh(context, obj, requested_voxel_size):
+    """Applies a Voxel Remesh modifier to produce a 100% watertight manifold volume."""
+    max_dim = max(obj.dimensions.x, obj.dimensions.y, obj.dimensions.z)
+    safe_floor = max_dim / 600.0 if max_dim > 0 else 1e-4
+    effective_voxel = max(requested_voxel_size, safe_floor)
+
+    bpy.ops.object.select_all(action='DESELECT')
+    obj.select_set(True)
+    context.view_layer.objects.active = obj
+
+    mod = obj.modifiers.new(name="Watertight_Voxel_Remesh", type='REMESH')
+    mod.mode = 'VOXEL'
+    mod.voxel_size = effective_voxel
+    mod.use_smooth_shade = False
+
+    bpy.ops.object.modifier_apply(modifier=mod.name)
 
 def write_binary_stl(filepath, bm):
     """Writes a triangulated BMesh directly to a standard Binary STL file without null-byte literals."""
@@ -245,7 +252,6 @@ def write_binary_stl(filepath, bm):
                     0,
                 )
             )
-
 
 # ==============================================================================
 # OPERATORS
@@ -281,7 +287,6 @@ class OBJECT_OT_delete_scene(bpy.types.Operator):
 
         self.report({'INFO'}, f"Deleted {obj_count} object(s) and {col_count} empty collection(s).")
         return {'FINISHED'}
-
 
 class OBJECT_OT_load_stl(bpy.types.Operator):
     """Imports an STL file, centers origins on imported parts, and frames the scene at 75%"""
@@ -332,7 +337,6 @@ class OBJECT_OT_load_stl(bpy.types.Operator):
         self.report({'INFO'}, f"Imported {len(imported_meshes)} mesh object(s) from STL.")
         return {'FINISHED'}
 
-
 class OBJECT_OT_zoom_selected_75(bpy.types.Operator):
     """Frames the currently selected objects at 75% of the active 3D Viewport"""
     bl_idname = "object.appendage_zoom_selected"
@@ -346,7 +350,6 @@ class OBJECT_OT_zoom_selected_75(bpy.types.Operator):
     def execute(self, context):
         frame_viewport_75(context, use_selected=True)
         return {'FINISHED'}
-
 
 class OBJECT_OT_prepare_mesh(bpy.types.Operator):
     """Splits the chosen mesh into loose parts, centers origins, moves to collection, and frames at 75%"""
@@ -405,7 +408,6 @@ class OBJECT_OT_prepare_mesh(bpy.types.Operator):
             wm.progress_end()
             scene.appendage_is_working = False
             scene.appendage_status_msg = ""
-
 
 class OBJECT_OT_join_and_cut(bpy.types.Operator):
     """Joins selected target parts, moves target to top, cuts overlapping collection objects, and hides target"""
@@ -534,7 +536,6 @@ class OBJECT_OT_join_and_cut(bpy.types.Operator):
             scene.appendage_is_working = False
             scene.appendage_status_msg = ""
 
-
 class OBJECT_OT_join_collection(bpy.types.Operator):
     """Joins all meshes in the chosen collection into one object, moves it to top, and deletes the empty collection"""
     bl_idname = "object.appendage_join_collection"
@@ -591,9 +592,8 @@ class OBJECT_OT_join_collection(bpy.types.Operator):
         self.report({'INFO'}, f"Joined {len(meshes)} mesh(es) into '{joined_obj.name}' at scene root.")
         return {'FINISHED'}
 
-
 class OBJECT_OT_export_scene_stls(bpy.types.Operator):
-    """Selects each mesh in the scene individually, optionally repairs non-manifold edges, and exports as .stl"""
+    """Selects each mesh in the scene individually, optionally repairs/remeshes non-manifold geometry, and exports as <Name>.stl"""
     bl_idname = "object.appendage_export_scene_stls"
     bl_label = "Export All Objects as STL"
     bl_options = {'REGISTER', 'UNDO'}
@@ -620,6 +620,8 @@ class OBJECT_OT_export_scene_stls(bpy.types.Operator):
         wm = context.window_manager
         include_hidden = scene.appendage_export_include_hidden
         fix_non_manifold = scene.appendage_fix_non_manifold
+        use_voxel_remesh = scene.appendage_use_voxel_remesh
+        voxel_size = scene.appendage_voxel_size
 
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
@@ -647,7 +649,7 @@ class OBJECT_OT_export_scene_stls(bpy.types.Operator):
 
             for idx, obj in enumerate(mesh_objects):
                 frac = idx / max(1, total)
-                update_ui_progress(context, wm, f"Exporting {idx + 1}/{total}: {obj.name}...", frac)
+                update_ui_progress(context, wm, f"Processing {idx + 1}/{total}: {obj.name}...", frac)
 
                 orig_hide_vp = obj.hide_viewport
                 orig_hide_get = obj.hide_get()
@@ -661,23 +663,35 @@ class OBJECT_OT_export_scene_stls(bpy.types.Operator):
                     obj.select_set(True)
                     context.view_layer.objects.active = obj
 
-                    if fix_non_manifold:
+                    nm_before_total += count_non_manifold_edges_in_mesh(obj.data)
+
+                    if use_voxel_remesh or fix_non_manifold:
                         if obj.data.users > 1:
                             obj.data = obj.data.copy()
 
+                    # Step A: Safe BMesh cleanup
+                    if fix_non_manifold:
                         bm_repair = bmesh.new()
                         bm_repair.from_mesh(obj.data)
-                        nm_before_total += count_non_manifold_edges(bm_repair)
-
                         repair_bmesh_safe(bm_repair)
-                        nm_after_total += count_non_manifold_edges(bm_repair)
-
                         bm_repair.to_mesh(obj.data)
                         obj.data.update()
                         bm_repair.free()
 
-                        depsgraph.update()
+                    # Step B: Voxel Remesh for 100% watertight manifold output
+                    if use_voxel_remesh:
+                        update_ui_progress(
+                            context,
+                            wm,
+                            f"Voxel remeshing {idx + 1}/{total}: {obj.name}...",
+                            frac + (0.5 / max(1, total)),
+                        )
+                        apply_voxel_remesh(context, obj, voxel_size)
 
+                    nm_after_total += count_non_manifold_edges_in_mesh(obj.data)
+                    depsgraph.update()
+
+                    # Step C: Evaluate world-space mesh and write Binary STL
                     eval_obj = obj.evaluated_get(depsgraph)
                     eval_mesh = eval_obj.to_mesh()
 
@@ -706,16 +720,13 @@ class OBJECT_OT_export_scene_stls(bpy.types.Operator):
                     obj.hide_viewport = orig_hide_vp
                     obj.hide_set(orig_hide_get)
 
-            msg = f"Exported {exported_count} STL file(s)"
-            if fix_non_manifold:
-                msg += f" (non-manifold edges: {nm_before_total} -> {nm_after_total})"
-            self.report({'INFO'}, msg + ".")
+            msg = f"Exported {exported_count} STL file(s) (non-manifold edges: {nm_before_total} -> {nm_after_total})."
+            self.report({'INFO'}, msg)
             return {'FINISHED'}
         finally:
             wm.progress_end()
             scene.appendage_is_working = False
             scene.appendage_status_msg = ""
-
 
 # ==============================================================================
 # UI PANEL
@@ -803,12 +814,15 @@ class VIEW3D_PT_appendage_splitter(bpy.types.Panel):
         box_export.label(text="4. Export Scene STLs", icon='EXPORT')
         box_export.prop(scene, "appendage_export_include_hidden", text="Include Hidden Objects")
         box_export.prop(scene, "appendage_fix_non_manifold", text="Fix Non-Manifold Edges")
+        box_export.prop(scene, "appendage_use_voxel_remesh", text="Voxel Remesh (100% Watertight)")
+
+        if scene.appendage_use_voxel_remesh:
+            box_export.prop(scene, "appendage_voxel_size", text="Voxel Size")
 
         row_exp = box_export.row()
         row_exp.scale_y = 1.3
         btn_exp_text = "Working..." if scene.appendage_is_working else "Export All Objects as STL"
         row_exp.operator("object.appendage_export_scene_stls", text=btn_exp_text, icon='FILE_3D')
-
 
 # ==============================================================================
 # REGISTRATION
@@ -824,7 +838,6 @@ classes = (
     OBJECT_OT_export_scene_stls,
     VIEW3D_PT_appendage_splitter,
 )
-
 
 def register():
     for cls in classes:
@@ -890,6 +903,20 @@ def register():
         default=False,
         description="Iteratively remove wire/multi-face non-manifold edges, weld doubles, and cap simple loops before export",
     )
+    bpy.types.Scene.appendage_use_voxel_remesh = bpy.props.BoolProperty(
+        name="Voxel Remesh (100% Watertight)",
+        default=False,
+        description="Apply a Voxel Remesh modifier to rebuild each mesh into a 100% watertight, zero-non-manifold volume",
+    )
+    bpy.types.Scene.appendage_voxel_size = bpy.props.FloatProperty(
+        name="Voxel Size",
+        default=0.1,
+        min=0.001,
+        soft_min=0.01,
+        soft_max=5.0,
+        precision=4,
+        description="Voxel resolution used when Voxel Remesh is enabled (smaller values preserve finer details)",
+    )
     bpy.types.Scene.appendage_is_working = bpy.props.BoolProperty(
         name="Is Working",
         default=False,
@@ -898,7 +925,6 @@ def register():
         name="Status Message",
         default="",
     )
-
 
 def unregister():
     for cls in reversed(classes):
@@ -915,9 +941,10 @@ def unregister():
     del bpy.types.Scene.appendage_joined_col_name
     del bpy.types.Scene.appendage_export_include_hidden
     del bpy.types.Scene.appendage_fix_non_manifold
+    del bpy.types.Scene.appendage_use_voxel_remesh
+    del bpy.types.Scene.appendage_voxel_size
     del bpy.types.Scene.appendage_is_working
     del bpy.types.Scene.appendage_status_msg
-
 
 if __name__ == "__main__":
     register()
