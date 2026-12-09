@@ -1,19 +1,25 @@
 bl_info = {
-    "name": "Collection Overlap Selector",
+    "name": "Appendage Splitter",
     "author": "AI Assistant",
-    "version": (1, 15),
+    "version": (1, 5),
     "blender": (3, 0, 0),
-    "location": "View3D > Sidebar (N) > Overlap Select",
-    "description": "Scene cleanup, STL import, mesh splitting, target joining, Boolean overlap cutting, and collection merging",
+    "location": "View3D > Sidebar (N) > Appendage Splitter",
+    "description": "Splits STL meshes, carves overlapping appendages via Boolean cuts, repairs non-manifold geometry, and exports individual STLs",
     "category": "Object",
 }
 
+import os
+import re
+import struct
 import bpy
 import bmesh
-from bpy_extras.io_utils import ImportHelper
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
+
+# ==============================================================================
+# HELPER FUNCTIONS
+# ==============================================================================
 
 def get_world_bvh(obj, depsgraph):
     """Creates a BVHTree for an object in world space, including modifiers."""
@@ -70,69 +76,184 @@ def filter_mesh_objects(self, obj):
     return obj.type == 'MESH'
 
 
-def get_or_create_collection(col_name, context):
-    """Gets an existing collection by name or creates and links it to the active scene."""
+def get_or_create_collection(col_name):
+    """Gets an existing collection by name or creates and links it to the scene root."""
     clean_name = col_name.strip() or "main"
     col = bpy.data.collections.get(clean_name)
     if col is None:
         col = bpy.data.collections.new(clean_name)
-        context.scene.collection.children.link(col)
-    elif col.name not in context.scene.collection.children:
-        is_linked = any(col.name in c.children for c in bpy.data.collections)
-        if not is_linked:
-            context.scene.collection.children.link(col)
+        bpy.context.scene.collection.children.link(col)
+    elif clean_name not in bpy.context.scene.collection.children and not any(
+        clean_name in c.children for c in bpy.data.collections
+    ):
+        bpy.context.scene.collection.children.link(col)
     return col
 
 
-def remove_collection_recursive(col):
-    """Recursively removes a collection and its child collections."""
+def move_object_to_collection(obj, target_col):
+    """Unlinks an object from all current collections and links it exclusively to target_col."""
+    for c in list(obj.users_collection):
+        c.objects.unlink(obj)
+    if obj.name not in target_col.objects:
+        target_col.objects.link(obj)
+
+
+def move_object_to_scene_root(obj):
+    """Unlinks an object from all collections and links it to the root Scene Collection."""
+    for c in list(obj.users_collection):
+        c.objects.unlink(obj)
+    root_col = bpy.context.scene.collection
+    if obj.name not in root_col.objects:
+        root_col.objects.link(obj)
+
+
+def remove_empty_collections(col):
+    """Recursively removes empty child collections and the collection itself if empty."""
     for child in list(col.children):
-        remove_collection_recursive(child)
-    bpy.data.collections.remove(col)
+        remove_empty_collections(child)
+    if len(col.objects) == 0 and len(col.children) == 0:
+        bpy.data.collections.remove(col)
 
 
-def center_origins_and_frame_view(context, objects, fill_ratio=0.75):
-    """Centers origin to geometry on given objects and frames them at fill_ratio of the 3D Viewport."""
-    if not objects:
-        return
-
-    bpy.ops.object.select_all(action='DESELECT')
-    for obj in objects:
-        obj.select_set(True)
-    context.view_layer.objects.active = objects[0]
-
-    bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='MEDIAN')
-
-    for window in context.window_manager.windows:
-        screen = window.screen
-        for area in screen.areas:
-            if area.type == 'VIEW_3D':
-                region = next((r for r in area.regions if r.type == 'WINDOW'), None)
-                space = area.spaces.active
-                if region and space and space.region_3d:
-                    with context.temp_override(window=window, area=area, region=region):
+def frame_viewport_75(context, use_selected=False):
+    """Frames either the entire scene or selected objects so they occupy ~75% of the active 3D Viewport."""
+    for area in context.screen.areas:
+        if area.type == 'VIEW_3D':
+            region = next((r for r in area.regions if r.type == 'WINDOW'), None)
+            space = area.spaces.active
+            if region and space and space.region_3d:
+                with context.temp_override(area=area, region=region):
+                    if use_selected:
                         bpy.ops.view3d.view_selected(use_all_regions=False)
-                    if fill_ratio > 0:
-                        space.region_3d.view_distance *= (1.0 / fill_ratio)
-                return
+                    else:
+                        bpy.ops.view3d.view_all(center=False)
+                space.region_3d.view_distance *= (1.0 / 0.75)
+                break
 
 
-def update_ui_status(context, message):
-    """Updates the live status banner in the N-panel and redraws the 3D Viewport."""
-    context.scene.overlap_status_message = message
-    for window in context.window_manager.windows:
-        for area in window.screen.areas:
-            if area.type == 'VIEW_3D':
-                area.tag_redraw()
-    try:
-        bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP', iterations=1)
-    except Exception:
-        pass
+def update_ui_progress(context, wm, message, step_fraction):
+    """Updates both the panel status message and the Blender cursor progress bar."""
+    context.scene.appendage_status_msg = message
+    wm.progress_update(step_fraction)
+    bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP', iterations=1)
 
+
+def sanitize_filename(name):
+    """Sanitizes an object name into a safe cross-platform filename."""
+    cleaned = re.sub(r'[\\/*?:"<>|]+', "_", name).strip()
+    return cleaned or "mesh_object"
+
+
+def count_non_manifold_edges(bm):
+    """Counts edges in a BMesh that are non-manifold (wire, boundary, or >2 faces)."""
+    return sum(1 for e in bm.edges if not e.is_manifold)
+
+
+def repair_bmesh_safe(bm):
+    """
+    Iteratively repairs non-manifold geometry without aggressive hole-bridging
+    that can introduce self-intersecting faces.
+    """
+    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=1e-5)
+    bm.normal_update()
+
+    bmesh.ops.dissolve_degenerate(bm, dist=1e-6, edges=bm.edges[:])
+    bm.normal_update()
+
+    for _ in range(5):
+        changed = False
+
+        wire_edges = [e for e in bm.edges if len(e.link_faces) == 0]
+        if wire_edges:
+            bmesh.ops.delete(bm, geom=wire_edges, context='EDGES')
+            changed = True
+
+        multi_edges = [e for e in bm.edges if len(e.link_faces) > 2]
+        if multi_edges:
+            bmesh.ops.delete(bm, geom=multi_edges, context='EDGES')
+            changed = True
+
+        loose_verts = [v for v in bm.verts if len(v.link_edges) == 0]
+        if loose_verts:
+            bmesh.ops.delete(bm, geom=loose_verts, context='VERTS')
+            changed = True
+
+        if not changed:
+            break
+
+    boundary_edges = [e for e in bm.edges if len(e.link_faces) == 1]
+    if boundary_edges:
+        visited = set()
+        for start_edge in boundary_edges:
+            if start_edge in visited:
+                continue
+            loop_edges = []
+            stack = [start_edge]
+            while stack:
+                curr = stack.pop()
+                if curr in visited:
+                    continue
+                visited.add(curr)
+                loop_edges.append(curr)
+                for v in curr.verts:
+                    for linked_e in v.link_edges:
+                        if linked_e not in visited and len(linked_e.link_faces) == 1:
+                            stack.append(linked_e)
+
+            loop_verts = {v for e in loop_edges for v in e.verts}
+            is_simple_loop = (
+                len(loop_edges) >= 3
+                and all(
+                    sum(1 for e in v.link_edges if e in loop_edges) == 2
+                    for v in loop_verts
+                )
+            )
+            if is_simple_loop:
+                try:
+                    bmesh.ops.contextual_create(bm, geom=loop_edges)
+                except Exception:
+                    pass
+
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    bm.normal_update()
+
+
+def write_binary_stl(filepath, bm):
+    """Writes a triangulated BMesh directly to a standard Binary STL file without null-byte literals."""
+    bmesh.ops.triangulate(bm, faces=bm.faces[:])
+    bm.normal_update()
+
+    raw_header = b"Exported by Appendage Splitter (Blender)"
+    pad_len = max(0, 80 - len(raw_header))
+    header = raw_header[:80] + (b" " * pad_len)
+
+    tri_faces = [f for f in bm.faces if len(f.verts) == 3]
+
+    with open(filepath, "wb") as f:
+        f.write(header)
+        f.write(struct.pack("<I", len(tri_faces)))
+        for face in tri_faces:
+            n = face.normal
+            v0, v1, v2 = face.verts[0].co, face.verts[1].co, face.verts[2].co
+            f.write(
+                struct.pack(
+                    "<12fH",
+                    n.x, n.y, n.z,
+                    v0.x, v0.y, v0.z,
+                    v1.x, v1.y, v1.z,
+                    v2.x, v2.y, v2.z,
+                    0,
+                )
+            )
+
+
+# ==============================================================================
+# OPERATORS
+# ==============================================================================
 
 class OBJECT_OT_delete_scene(bpy.types.Operator):
-    """Deletes all objects and empty collections from the current scene"""
-    bl_idname = "object.delete_all_scene_items"
+    """Deletes all objects and empty collections from the scene"""
+    bl_idname = "object.appendage_delete_scene"
     bl_label = "Delete Scene"
     bl_options = {'REGISTER', 'UNDO'}
 
@@ -143,130 +264,114 @@ class OBJECT_OT_delete_scene(bpy.types.Operator):
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
 
-        obj_count = len(context.scene.objects)
-
-        for obj in list(context.scene.objects):
+        obj_count = len(bpy.data.objects)
+        for obj in list(bpy.data.objects):
             bpy.data.objects.remove(obj, do_unlink=True)
 
-        def remove_empty_collections(parent_col):
-            removed = 0
-            for child in list(parent_col.children):
-                removed += remove_empty_collections(child)
-                if len(child.objects) == 0 and len(child.children) == 0:
-                    bpy.data.collections.remove(child)
-                    removed += 1
-            return removed
+        col_count = 0
+        for col in list(context.scene.collection.children):
+            before = len(bpy.data.collections)
+            remove_empty_collections(col)
+            col_count += max(0, before - len(bpy.data.collections))
 
-        col_count = remove_empty_collections(context.scene.collection)
-
-        context.scene.overlap_split_obj = None
-        context.scene.overlap_target_col = None
-        context.scene.overlap_target_obj = None
-        context.scene.overlap_status_message = ""
-
-        bpy.ops.outliner.orphans_purge(do_local_ids=True, do_linked_ids=True, do_recursive=True)
+        for block_collection in (bpy.data.meshes, bpy.data.materials, bpy.data.images):
+            for block in list(block_collection):
+                if block.users == 0:
+                    block_collection.remove(block)
 
         self.report({'INFO'}, f"Deleted {obj_count} object(s) and {col_count} empty collection(s).")
         return {'FINISHED'}
 
 
-class OBJECT_OT_load_stl_file(bpy.types.Operator, ImportHelper):
-    """Import an STL file into the scene, center origins, and frame view"""
-    bl_idname = "object.load_stl_into_scene"
+class OBJECT_OT_load_stl(bpy.types.Operator):
+    """Imports an STL file, centers origins on imported parts, and frames the scene at 75%"""
+    bl_idname = "object.appendage_load_stl"
     bl_label = "Load STL"
     bl_options = {'REGISTER', 'UNDO'}
 
-    filename_ext = ".stl"
-    filter_glob: bpy.props.StringProperty(
-        default="*.stl",
-        options={'HIDDEN'},
-        maxlen=255,
-    )
+    filepath: bpy.props.StringProperty(subtype='FILE_PATH')
+    filter_glob: bpy.props.StringProperty(default="*.stl;*.STL", options={'HIDDEN'})
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
 
     def execute(self, context):
+        if not self.filepath or not os.path.isfile(self.filepath):
+            self.report({'ERROR'}, "Invalid STL file path.")
+            return {'CANCELLED'}
+
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
 
-        before_objs = set(context.scene.objects)
+        existing_objs = set(bpy.data.objects)
 
-        if hasattr(bpy.ops.wm, "stl_import"):
+        if hasattr(bpy.ops.wm, "stl_import") and bpy.ops.wm.stl_import.poll():
             bpy.ops.wm.stl_import(filepath=self.filepath)
         else:
+            if not hasattr(bpy.ops.import_mesh, "stl"):
+                bpy.ops.preferences.addon_enable(module="io_mesh_stl")
             bpy.ops.import_mesh.stl(filepath=self.filepath)
 
-        imported_objs = [
-            obj for obj in context.scene.objects
-            if obj not in before_objs and obj.type == 'MESH'
+        imported_meshes = [
+            obj for obj in bpy.data.objects
+            if obj not in existing_objs and obj.type == 'MESH'
         ]
 
-        if imported_objs:
-            center_origins_and_frame_view(context, imported_objs, fill_ratio=0.75)
-            if len(imported_objs) == 1:
-                context.scene.overlap_split_obj = imported_objs[0]
+        if imported_meshes:
+            bpy.ops.object.select_all(action='DESELECT')
+            for obj in imported_meshes:
+                obj.select_set(True)
+            context.view_layer.objects.active = imported_meshes[0]
+            bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='MEDIAN')
 
-        self.report({'INFO'}, f"Imported {len(imported_objs)} mesh object(s) from STL.")
+            if len(imported_meshes) == 1:
+                context.scene.appendage_split_obj = imported_meshes[0]
+
+        frame_viewport_75(context, use_selected=False)
+        self.report({'INFO'}, f"Imported {len(imported_meshes)} mesh object(s) from STL.")
         return {'FINISHED'}
 
 
-class OBJECT_OT_zoom_to_selected(bpy.types.Operator):
+class OBJECT_OT_zoom_selected_75(bpy.types.Operator):
     """Frames the currently selected objects at 75% of the active 3D Viewport"""
-    bl_idname = "object.zoom_to_selected_75"
+    bl_idname = "object.appendage_zoom_selected"
     bl_label = "Zoom to Selected (75%)"
-    bl_options = {'REGISTER', 'UNDO'}
+    bl_options = {'REGISTER'}
 
     @classmethod
     def poll(cls, context):
         return len(context.selected_objects) > 0
 
     def execute(self, context):
-        selected = list(context.selected_objects)
-        if not selected:
-            return {'CANCELLED'}
-
-        for window in context.window_manager.windows:
-            screen = window.screen
-            for area in screen.areas:
-                if area.type == 'VIEW_3D':
-                    region = next((r for r in area.regions if r.type == 'WINDOW'), None)
-                    space = area.spaces.active
-                    if region and space and space.region_3d:
-                        with context.temp_override(window=window, area=area, region=region):
-                            bpy.ops.view3d.view_selected(use_all_regions=False)
-                        space.region_3d.view_distance *= (1.0 / 0.75)
-                    self.report({'INFO'}, f"Framed {len(selected)} selected object(s) at 75%.")
-                    return {'FINISHED'}
-
-        self.report({'WARNING'}, "No active 3D Viewport found.")
-        return {'CANCELLED'}
+        frame_viewport_75(context, use_selected=True)
+        return {'FINISHED'}
 
 
-class OBJECT_OT_split_loose_parts(bpy.types.Operator):
-    """Separates the chosen mesh into loose parts, moves them into a collection, centers origins, and frames the view"""
-    bl_idname = "object.split_selected_loose_parts"
+class OBJECT_OT_prepare_mesh(bpy.types.Operator):
+    """Splits the chosen mesh into loose parts, centers origins, moves to collection, and frames at 75%"""
+    bl_idname = "object.appendage_prepare_mesh"
     bl_label = "Split into Loose Parts"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
-        obj = context.scene.overlap_split_obj
-        return obj is not None and obj.type == 'MESH' and not context.scene.overlap_is_working
+        obj = context.scene.appendage_split_obj
+        return obj is not None and obj.type == 'MESH' and not context.scene.appendage_is_working
 
     def execute(self, context):
-        obj = context.scene.overlap_split_obj
-        col_name = context.scene.overlap_split_col_name
+        scene = context.scene
         wm = context.window_manager
+        obj = scene.appendage_split_obj
+        col_name = scene.appendage_prep_col_name
 
-        if context.mode != 'OBJECT':
-            bpy.ops.object.mode_set(mode='OBJECT')
-
-        context.scene.overlap_is_working = True
-        wm.progress_begin(0, 100)
-        for window in wm.windows:
-            window.cursor_set('WAIT')
+        scene.appendage_is_working = True
+        wm.progress_begin(0.0, 1.0)
 
         try:
-            wm.progress_update(10)
-            update_ui_status(context, "Step 1: Separating mesh into loose parts...")
+            update_ui_progress(context, wm, "Separating loose parts...", 0.15)
+            if context.mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode='OBJECT')
 
             bpy.ops.object.select_all(action='DESELECT')
             obj.select_set(True)
@@ -277,90 +382,70 @@ class OBJECT_OT_split_loose_parts(bpy.types.Operator):
             bpy.ops.mesh.separate(type='LOOSE')
             bpy.ops.object.mode_set(mode='OBJECT')
 
-            wm.progress_update(45)
-            update_ui_status(context, "Step 1: Centering origins on split pieces...")
+            split_parts = [o for o in context.selected_objects if o.type == 'MESH']
 
-            split_objects = list(context.selected_objects)
-            center_origins_and_frame_view(context, split_objects, fill_ratio=0.75)
+            update_ui_progress(context, wm, "Centering origins on parts...", 0.50)
+            if split_parts:
+                bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='MEDIAN')
 
-            wm.progress_update(75)
-            update_ui_status(context, "Step 1: Moving pieces into collection...")
+            update_ui_progress(context, wm, f"Moving {len(split_parts)} parts to '{col_name}'...", 0.75)
+            target_col = get_or_create_collection(col_name)
+            for part in split_parts:
+                move_object_to_collection(part, target_col)
 
-            target_col = get_or_create_collection(col_name, context)
+            scene.appendage_target_col = target_col
+            scene.appendage_split_obj = None
 
-            total_split = max(len(split_objects), 1)
-            for idx, part in enumerate(split_objects):
-                for existing_col in list(part.users_collection):
-                    existing_col.objects.unlink(part)
-                target_col.objects.link(part)
-                if idx % 20 == 0:
-                    wm.progress_update(75 + int((idx / total_split) * 25))
+            update_ui_progress(context, wm, "Framing viewport...", 0.95)
+            frame_viewport_75(context, use_selected=False)
 
-            context.scene.overlap_target_col = target_col
-            context.scene.overlap_split_obj = None
-
-            wm.progress_update(100)
-            self.report({'INFO'}, f"Split into {len(split_objects)} object(s) in collection '{target_col.name}'.")
+            self.report({'INFO'}, f"Split into {len(split_parts)} part(s) inside '{target_col.name}'.")
             return {'FINISHED'}
-
         finally:
             wm.progress_end()
-            context.scene.overlap_is_working = False
-            update_ui_status(context, "")
-            for window in wm.windows:
-                window.cursor_set('DEFAULT')
+            scene.appendage_is_working = False
+            scene.appendage_status_msg = ""
 
 
-class OBJECT_OT_join_and_cut_overlapping(bpy.types.Operator):
-    """Joins selected meshes into Target, moves to top of Outliner, finds overlapping parts in collection, and cuts them"""
-    bl_idname = "object.join_and_cut_overlapping"
+class OBJECT_OT_join_and_cut(bpy.types.Operator):
+    """Joins selected target parts, moves target to top, cuts overlapping collection objects, and hides target"""
+    bl_idname = "object.appendage_join_and_cut"
     bl_label = "Join & Cut Overlapping"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
-        selected_meshes = [obj for obj in context.selected_objects if obj.type == 'MESH']
+        scene = context.scene
+        selected_meshes = [o for o in context.selected_objects if o.type == 'MESH']
         return (
-            not context.scene.overlap_is_working and
-            len(selected_meshes) > 0 and
-            context.scene.overlap_target_col is not None
+            scene.appendage_target_col is not None
+            and len(selected_meshes) > 0
+            and not scene.appendage_is_working
         )
 
     def execute(self, context):
-        col = context.scene.overlap_target_col
-        target_name = context.scene.overlap_join_name.strip() or "Target_Mesh"
-        include_sub = context.scene.overlap_include_subcollections
-        solver = context.scene.overlap_boolean_solver
-        hide_target = context.scene.overlap_hide_target_after_cut
-        delete_empty = context.scene.overlap_delete_empty_meshes
+        scene = context.scene
         wm = context.window_manager
+        col = scene.appendage_target_col
+        target_name = scene.appendage_target_name.strip() or "Target_Mesh"
+        include_sub = scene.appendage_include_subcollections
+        solver = scene.appendage_boolean_solver
+        delete_empty = scene.appendage_delete_empty_meshes
+        hide_target = scene.appendage_hide_target_after_cut
 
-        if context.mode != 'OBJECT':
-            bpy.ops.object.mode_set(mode='OBJECT')
-
-        selected_meshes = [obj for obj in context.selected_objects if obj.type == 'MESH']
-        if not selected_meshes:
-            self.report({'WARNING'}, "No mesh objects selected for the target.")
-            return {'CANCELLED'}
-
-        context.scene.overlap_is_working = True
-        wm.progress_begin(0, 100)
-        for window in wm.windows:
-            window.cursor_set('WAIT')
+        scene.appendage_is_working = True
+        wm.progress_begin(0.0, 1.0)
 
         try:
-            # 1. Join selected meshes into Target
-            wm.progress_update(5)
-            update_ui_status(context, "Step 2: Joining target mesh...")
+            if context.mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode='OBJECT')
 
-            active_obj = context.view_layer.objects.active
-            if active_obj not in selected_meshes:
-                active_obj = selected_meshes[0]
-
+            update_ui_progress(context, wm, "Joining target mesh...", 0.10)
+            selected_meshes = [o for o in context.selected_objects if o.type == 'MESH']
             bpy.ops.object.select_all(action='DESELECT')
-            for obj in selected_meshes:
-                obj.select_set(True)
-            context.view_layer.objects.active = active_obj
+            for m in selected_meshes:
+                m.select_set(True)
+            context.view_layer.objects.active = selected_meshes[0]
 
             if len(selected_meshes) > 1:
                 bpy.ops.object.join()
@@ -369,53 +454,35 @@ class OBJECT_OT_join_and_cut_overlapping(bpy.types.Operator):
             target.name = target_name
             if target.data:
                 target.data.name = target_name
+            move_object_to_scene_root(target)
 
-            # Move joined target to top of Outliner tree (Scene Collection)
-            for existing_col in list(target.users_collection):
-                existing_col.objects.unlink(target)
-            if target.name not in context.scene.collection.objects:
-                context.scene.collection.objects.link(target)
-
-            context.scene.overlap_target_obj = target
-
-            # 2. Detect overlapping objects inside collection
-            wm.progress_update(20)
-            update_ui_status(context, "Step 2: Finding overlapping parts...")
-
+            update_ui_progress(context, wm, "Finding overlapping parts...", 0.25)
             depsgraph = context.evaluated_depsgraph_get()
             target_bvh = get_world_bvh(target, depsgraph)
 
-            objects_to_check = [
-                obj for obj in (col.all_objects if include_sub else col.objects)
-                if obj.type == 'MESH' and obj != target and not obj.hide_viewport
+            candidates = [
+                o for o in (col.all_objects if include_sub else col.objects)
+                if o.type == 'MESH' and o != target and not o.hide_viewport
             ]
-            overlapping_objs = []
-            total_check = max(len(objects_to_check), 1)
 
-            for idx, obj in enumerate(objects_to_check):
+            overlapping = []
+            total_cand = max(1, len(candidates))
+            for idx, obj in enumerate(candidates):
+                if idx % 10 == 0:
+                    frac = 0.25 + 0.25 * (idx / total_cand)
+                    update_ui_progress(context, wm, f"Checking overlap ({idx + 1}/{len(candidates)})...", frac)
                 obj_bvh = get_world_bvh(obj, depsgraph)
                 if check_mesh_overlap(obj, obj_bvh, target, target_bvh):
-                    overlapping_objs.append(obj)
-                if idx % 10 == 0:
-                    wm.progress_update(20 + int((idx / total_check) * 30))
+                    overlapping.append(obj)
 
-            if not overlapping_objs:
-                wm.progress_update(100)
-                if hide_target:
-                    target.hide_set(True)
-                self.report({'INFO'}, f"Joined '{target.name}'. No overlapping objects found in '{col.name}'.")
-                return {'FINISHED'}
-
-            # 3. Apply Difference Boolean cut to each overlapping object
-            wm.progress_update(50)
             cut_count = 0
             deleted_count = 0
-            surviving_objs = []
-            total_overlap = len(overlapping_objs)
+            surviving = []
+            total_ov = max(1, len(overlapping))
 
-            for idx, obj in enumerate(overlapping_objs, start=1):
-                wm.progress_update(50 + int(((idx - 1) / total_overlap) * 50))
-                update_ui_status(context, f"Step 2: Cutting part {idx} of {total_overlap}...")
+            for idx, obj in enumerate(overlapping):
+                frac = 0.50 + 0.45 * (idx / total_ov)
+                update_ui_progress(context, wm, f"Cutting part {idx + 1} of {len(overlapping)}...", frac)
 
                 if obj.data.users > 1:
                     obj.data = obj.data.copy()
@@ -424,7 +491,7 @@ class OBJECT_OT_join_and_cut_overlapping(bpy.types.Operator):
                 obj.select_set(True)
                 context.view_layer.objects.active = obj
 
-                mod = obj.modifiers.new(name="Overlap_Cut", type='BOOLEAN')
+                mod = obj.modifiers.new(name="Appendage_Cut", type='BOOLEAN')
                 mod.operation = 'DIFFERENCE'
                 mod.object = target
                 mod.solver = solver
@@ -432,234 +499,330 @@ class OBJECT_OT_join_and_cut_overlapping(bpy.types.Operator):
                 try:
                     bpy.ops.object.modifier_apply(modifier=mod.name)
                     cut_count += 1
-
-                    if delete_empty and len(obj.data.vertices) == 0:
-                        mesh_data = obj.data
-                        bpy.data.objects.remove(obj, do_unlink=True)
-                        if mesh_data and mesh_data.users == 0:
-                            bpy.data.meshes.remove(mesh_data)
-                        deleted_count += 1
-                    else:
-                        surviving_objs.append(obj)
-
                 except RuntimeError as e:
                     obj.modifiers.remove(mod)
-                    surviving_objs.append(obj)
                     self.report({'WARNING'}, f"Skipped '{obj.name}': {e}")
+                    surviving.append(obj)
+                    continue
 
+                if delete_empty and len(obj.data.vertices) == 0:
+                    mesh_data = obj.data
+                    bpy.data.objects.remove(obj, do_unlink=True)
+                    if mesh_data.users == 0:
+                        bpy.data.meshes.remove(mesh_data)
+                    deleted_count += 1
+                else:
+                    surviving.append(obj)
+
+            update_ui_progress(context, wm, "Finalizing...", 0.98)
             bpy.ops.object.select_all(action='DESELECT')
-            for obj in surviving_objs:
+            for obj in surviving:
                 obj.select_set(True)
-
-            if surviving_objs:
-                context.view_layer.objects.active = surviving_objs[0]
+            if surviving:
+                context.view_layer.objects.active = surviving[0]
 
             if hide_target:
                 target.hide_set(True)
 
-            wm.progress_update(100)
-
-            msg = f"Joined '{target.name}' & cut {cut_count} object(s)"
+            msg = f"Cut {cut_count} overlapping part(s)"
             if deleted_count > 0:
-                msg += f" ({deleted_count} empty mesh(es) deleted)"
+                msg += f", deleted {deleted_count} empty mesh(es)"
             self.report({'INFO'}, msg + ".")
             return {'FINISHED'}
-
         finally:
             wm.progress_end()
-            context.scene.overlap_is_working = False
-            update_ui_status(context, "")
-            for window in wm.windows:
-                window.cursor_set('DEFAULT')
+            scene.appendage_is_working = False
+            scene.appendage_status_msg = ""
 
 
-class OBJECT_OT_join_collection_to_top(bpy.types.Operator):
-    """Joins all mesh objects in the collection into one object at the top of the tree and deletes the empty collection"""
-    bl_idname = "object.join_collection_to_single_object"
+class OBJECT_OT_join_collection(bpy.types.Operator):
+    """Joins all meshes in the chosen collection into one object, moves it to top, and deletes the empty collection"""
+    bl_idname = "object.appendage_join_collection"
     bl_label = "Join Collection"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
         return (
-            not context.scene.overlap_is_working and
-            context.scene.overlap_target_col is not None
+            context.scene.appendage_target_col is not None
+            and not context.scene.appendage_is_working
         )
 
     def execute(self, context):
-        col = context.scene.overlap_target_col
-        include_sub = context.scene.overlap_include_subcollections
-        joined_name = context.scene.overlap_collection_join_name.strip() or "Joined_Collection"
-        wm = context.window_manager
+        scene = context.scene
+        col = scene.appendage_target_col
+        joined_name = scene.appendage_joined_col_name.strip() or "Joined_Collection"
+        include_sub = scene.appendage_include_subcollections
 
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
 
-        source_objects = list(col.all_objects if include_sub else col.objects)
-        mesh_objects = [obj for obj in source_objects if obj.type == 'MESH']
+        meshes = [
+            o for o in (col.all_objects if include_sub else col.objects)
+            if o.type == 'MESH'
+        ]
 
-        if not mesh_objects:
-            self.report({'WARNING'}, f"No mesh objects found in collection '{col.name}'.")
+        if not meshes:
+            self.report({'WARNING'}, f"No mesh objects found in '{col.name}'.")
             return {'CANCELLED'}
 
-        context.scene.overlap_is_working = True
-        wm.progress_begin(0, 100)
-        for window in wm.windows:
-            window.cursor_set('WAIT')
+        bpy.ops.object.select_all(action='DESELECT')
+        for m in meshes:
+            if m.hide_viewport:
+                m.hide_viewport = False
+            if m.hide_get():
+                m.hide_set(False)
+            m.select_set(True)
+
+        context.view_layer.objects.active = meshes[0]
+
+        if len(meshes) > 1:
+            bpy.ops.object.join()
+
+        joined_obj = context.view_layer.objects.active
+        joined_obj.name = joined_name
+        if joined_obj.data:
+            joined_obj.data.name = joined_name
+
+        move_object_to_scene_root(joined_obj)
+        scene.appendage_target_col = None
+        remove_empty_collections(col)
+
+        self.report({'INFO'}, f"Joined {len(meshes)} mesh(es) into '{joined_obj.name}' at scene root.")
+        return {'FINISHED'}
+
+
+class OBJECT_OT_export_scene_stls(bpy.types.Operator):
+    """Selects each mesh in the scene individually, optionally repairs non-manifold edges, and exports as .stl"""
+    bl_idname = "object.appendage_export_scene_stls"
+    bl_label = "Export All Objects as STL"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    directory: bpy.props.StringProperty(subtype='DIR_PATH')
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            any(o.type == 'MESH' for o in bpy.data.objects)
+            and not context.scene.appendage_is_working
+        )
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        if not self.directory or not os.path.isdir(self.directory):
+            self.report({'ERROR'}, "Invalid export folder selected.")
+            return {'CANCELLED'}
+
+        scene = context.scene
+        wm = context.window_manager
+        include_hidden = scene.appendage_export_include_hidden
+        fix_non_manifold = scene.appendage_fix_non_manifold
+
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        mesh_objects = [
+            o for o in scene.objects
+            if o.type == 'MESH' and (include_hidden or (not o.hide_viewport and not o.hide_get()))
+        ]
+
+        if not mesh_objects:
+            self.report({'WARNING'}, "No eligible mesh objects found to export.")
+            return {'CANCELLED'}
+
+        scene.appendage_is_working = True
+        wm.progress_begin(0.0, 1.0)
+
+        exported_count = 0
+        nm_before_total = 0
+        nm_after_total = 0
+        used_filenames = set()
 
         try:
-            wm.progress_update(25)
-            update_ui_status(context, f"Step 3: Joining {len(mesh_objects)} object(s) in '{col.name}'...")
+            depsgraph = context.evaluated_depsgraph_get()
+            total = len(mesh_objects)
 
-            bpy.ops.object.select_all(action='DESELECT')
-            for obj in mesh_objects:
-                if obj.hide_viewport:
+            for idx, obj in enumerate(mesh_objects):
+                frac = idx / max(1, total)
+                update_ui_progress(context, wm, f"Exporting {idx + 1}/{total}: {obj.name}...", frac)
+
+                orig_hide_vp = obj.hide_viewport
+                orig_hide_get = obj.hide_get()
+                if orig_hide_vp:
                     obj.hide_viewport = False
-                if obj.hide_get():
+                if orig_hide_get:
                     obj.hide_set(False)
-                obj.select_set(True)
 
-            context.view_layer.objects.active = mesh_objects[0]
+                try:
+                    bpy.ops.object.select_all(action='DESELECT')
+                    obj.select_set(True)
+                    context.view_layer.objects.active = obj
 
-            if len(mesh_objects) > 1:
-                bpy.ops.object.join()
+                    if fix_non_manifold:
+                        if obj.data.users > 1:
+                            obj.data = obj.data.copy()
 
-            wm.progress_update(65)
-            update_ui_status(context, "Step 3: Moving joined mesh to top of Outliner...")
+                        bm_repair = bmesh.new()
+                        bm_repair.from_mesh(obj.data)
+                        nm_before_total += count_non_manifold_edges(bm_repair)
 
-            joined_obj = context.view_layer.objects.active
-            joined_obj.name = joined_name
-            if joined_obj.data:
-                joined_obj.data.name = joined_name
+                        repair_bmesh_safe(bm_repair)
+                        nm_after_total += count_non_manifold_edges(bm_repair)
 
-            # Unlink from all collections and link directly to top-level Scene Collection
-            for existing_col in list(joined_obj.users_collection):
-                existing_col.objects.unlink(joined_obj)
-            if joined_obj.name not in context.scene.collection.objects:
-                context.scene.collection.objects.link(joined_obj)
+                        bm_repair.to_mesh(obj.data)
+                        obj.data.update()
+                        bm_repair.free()
 
-            # Delete the collection if it is now empty
-            wm.progress_update(85)
-            update_ui_status(context, "Step 3: Cleaning up empty collection...")
+                        depsgraph.update()
 
-            col_deleted = False
-            old_col_name = col.name
-            remaining_objs = col.all_objects if include_sub else col.objects
-            if len(remaining_objs) == 0:
-                context.scene.overlap_target_col = None
-                if include_sub:
-                    remove_collection_recursive(col)
-                elif len(col.children) == 0:
-                    bpy.data.collections.remove(col)
-                col_deleted = True
+                    eval_obj = obj.evaluated_get(depsgraph)
+                    eval_mesh = eval_obj.to_mesh()
 
-            bpy.ops.object.select_all(action='DESELECT')
-            joined_obj.select_set(True)
-            context.view_layer.objects.active = joined_obj
+                    bm_export = bmesh.new()
+                    bm_export.from_mesh(eval_mesh)
+                    bm_export.transform(obj.matrix_world)
 
-            wm.progress_update(100)
-            status_msg = f"Joined {len(mesh_objects)} object(s) into '{joined_obj.name}' at top of tree"
-            if col_deleted:
-                status_msg += f" and deleted empty collection '{old_col_name}'"
-            self.report({'INFO'}, status_msg + ".")
+                    base_name = sanitize_filename(obj.name)
+                    candidate = base_name
+                    suffix = 1
+                    while candidate.lower() in used_filenames:
+                        candidate = f"{base_name}_{suffix}"
+                        suffix += 1
+                    used_filenames.add(candidate.lower())
+
+                    out_path = os.path.join(self.directory, f"{candidate}.stl")
+                    write_binary_stl(out_path, bm_export)
+
+                    bm_export.free()
+                    eval_obj.to_mesh_clear()
+                    exported_count += 1
+
+                except Exception as e:
+                    self.report({'ERROR'}, f"STL export failed on '{obj.name}': {e}")
+                finally:
+                    obj.hide_viewport = orig_hide_vp
+                    obj.hide_set(orig_hide_get)
+
+            msg = f"Exported {exported_count} STL file(s)"
+            if fix_non_manifold:
+                msg += f" (non-manifold edges: {nm_before_total} -> {nm_after_total})"
+            self.report({'INFO'}, msg + ".")
             return {'FINISHED'}
-
         finally:
             wm.progress_end()
-            context.scene.overlap_is_working = False
-            update_ui_status(context, "")
-            for window in wm.windows:
-                window.cursor_set('DEFAULT')
+            scene.appendage_is_working = False
+            scene.appendage_status_msg = ""
 
 
-class VIEW3D_PT_overlap_selector(bpy.types.Panel):
-    """Creates a Panel in the 3D Viewport N-Panel"""
-    bl_label = "Collection Overlap Selector"
-    bl_idname = "VIEW3D_PT_overlap_selector"
+# ==============================================================================
+# UI PANEL
+# ==============================================================================
+
+class VIEW3D_PT_appendage_splitter(bpy.types.Panel):
+    """Creates the Appendage Splitter Panel in the 3D Viewport N-Panel"""
+    bl_label = "Appendage Splitter"
+    bl_idname = "VIEW3D_PT_appendage_splitter"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = 'Overlap Select'
+    bl_category = 'Appendage Splitter'
 
     def draw(self, context):
         layout = self.layout
         scene = context.scene
 
-        if scene.overlap_is_working:
+        if scene.appendage_is_working:
             status_box = layout.box()
             status_box.alert = True
-            status_box.label(text=scene.overlap_status_message or "Working...", icon='TIME')
-            layout.separator()
+            status_box.label(
+                text=scene.appendage_status_msg or "Working...",
+                icon='SORTTIME',
+            )
 
         # --- SECTION 0: Scene Setup ---
-        box_cleanup = layout.box()
-        box_cleanup.label(text="0. Scene Setup", icon='SCENE_DATA')
-        row_clean = box_cleanup.row(align=True)
-        row_clean.scale_y = 1.2
-        row_clean.operator("object.delete_all_scene_items", icon='TRASH')
-        row_clean.operator("object.load_stl_into_scene", icon='IMPORT')
+        box_setup = layout.box()
+        box_setup.label(text="0. Scene Setup", icon='SCENE_DATA')
+        row_top = box_setup.row(align=True)
+        row_top.scale_y = 1.2
+        row_top.operator("object.appendage_delete_scene", icon='TRASH')
+        row_top.operator("object.appendage_load_stl", icon='IMPORT')
 
-        row_zoom = box_cleanup.row()
-        row_zoom.scale_y = 1.15
-        row_zoom.operator("object.zoom_to_selected_75", icon='VIEWZOOM')
-
-        layout.separator()
-
-        # --- SECTION 1: Split Object ---
-        box_split = layout.box()
-        box_split.label(text="1. Prepare Mesh", icon='MOD_EXPLODE')
-        col_split = box_split.column(align=True)
-        col_split.prop(scene, "overlap_split_obj", text="Object")
-        col_split.prop(scene, "overlap_split_col_name", text="Collection")
-
-        row_split = box_split.row()
-        row_split.scale_y = 1.2
-        btn_split_text = "Working..." if scene.overlap_is_working else "Split into Loose Parts"
-        row_split.operator("object.split_selected_loose_parts", text=btn_split_text, icon='UNLINKED')
+        row_zoom = box_setup.row()
+        row_zoom.operator("object.appendage_zoom_selected", icon='VIEW_ZOOM')
 
         layout.separator()
 
-        # --- SECTION 2: Join Target & Cut Overlapping ---
-        box_action = layout.box()
-        box_action.label(text="2. Join Target & Cut", icon='MOD_BOOLEAN')
+        # --- SECTION 1: Prepare Mesh ---
+        box_prep = layout.box()
+        box_prep.label(text="1. Prepare Mesh", icon='MOD_EXPLODE')
+        col_prep = box_prep.column(align=True)
+        col_prep.prop(scene, "appendage_split_obj", text="Object")
+        col_prep.prop(scene, "appendage_prep_col_name", text="Collection")
 
-        col_settings = box_action.column(align=True)
-        col_settings.prop(scene, "overlap_join_name", text="Target Name")
-        col_settings.prop(scene, "overlap_target_col", text="Collection")
-        col_settings.prop(scene, "overlap_boolean_solver", text="Solver")
+        row_prep = box_prep.row()
+        row_prep.scale_y = 1.25
+        btn_prep_text = "Working..." if scene.appendage_is_working else "Split into Loose Parts"
+        row_prep.operator("object.appendage_prepare_mesh", text=btn_prep_text, icon='UNLINKED')
 
-        box_action.prop(scene, "overlap_include_subcollections", text="Include Sub-Collections")
-        box_action.prop(scene, "overlap_hide_target_after_cut", text="Hide Target After Cut")
-        box_action.prop(scene, "overlap_delete_empty_meshes", text="Delete Empty Meshes")
+        layout.separator()
 
-        row_action = box_action.row()
-        row_action.scale_y = 1.35
-        btn_text = "Working..." if scene.overlap_is_working else "Join & Cut Overlapping"
-        row_action.operator("object.join_and_cut_overlapping", text=btn_text, icon='SELECT_SUBTRACT')
+        # --- SECTION 2: Join Target & Cut ---
+        box_cut = layout.box()
+        box_cut.label(text="2. Join Target & Cut", icon='SELECT_INTERSECT')
+        col_cut = box_cut.column(align=True)
+        col_cut.prop(scene, "appendage_target_name", text="Target Name")
+        col_cut.prop(scene, "appendage_target_col", text="Collection")
+        col_cut.prop(scene, "appendage_boolean_solver", text="Solver")
+
+        box_cut.prop(scene, "appendage_include_subcollections", text="Include Sub-Collections")
+        box_cut.prop(scene, "appendage_delete_empty_meshes", text="Delete Empty Meshes")
+        box_cut.prop(scene, "appendage_hide_target_after_cut", text="Hide Target After Cut")
+
+        row_cut = box_cut.row()
+        row_cut.scale_y = 1.3
+        btn_cut_text = "Working..." if scene.appendage_is_working else "Join & Cut Overlapping"
+        row_cut.operator("object.appendage_join_and_cut", text=btn_cut_text, icon='SELECT_SUBTRACT')
 
         layout.separator()
 
         # --- SECTION 3: Join Collection ---
-        box_merge = layout.box()
-        box_merge.label(text="3. Join Collection", icon='OUTLINER_OB_GROUP_INSTANCE')
+        box_join_col = layout.box()
+        box_join_col.label(text="3. Join Collection", icon='OUTLINER_COLLECTION')
+        box_join_col.prop(scene, "appendage_joined_col_name", text="Joined Name")
 
-        col_merge = box_merge.column(align=True)
-        col_merge.prop(scene, "overlap_target_col", text="Collection")
-        col_merge.prop(scene, "overlap_collection_join_name", text="Joined Name")
+        row_jcol = box_join_col.row()
+        row_jcol.scale_y = 1.25
+        row_jcol.operator("object.appendage_join_collection", icon='AUTOMERGE_ON')
 
-        row_merge = box_merge.row()
-        row_merge.scale_y = 1.3
-        btn_merge_text = "Working..." if scene.overlap_is_working else "Join Collection"
-        row_merge.operator("object.join_collection_to_single_object", text=btn_merge_text, icon='AUTOMERGE_ON')
+        layout.separator()
 
+        # --- SECTION 4: Export Scene STLs ---
+        box_export = layout.box()
+        box_export.label(text="4. Export Scene STLs", icon='EXPORT')
+        box_export.prop(scene, "appendage_export_include_hidden", text="Include Hidden Objects")
+        box_export.prop(scene, "appendage_fix_non_manifold", text="Fix Non-Manifold Edges")
+
+        row_exp = box_export.row()
+        row_exp.scale_y = 1.3
+        btn_exp_text = "Working..." if scene.appendage_is_working else "Export All Objects as STL"
+        row_exp.operator("object.appendage_export_scene_stls", text=btn_exp_text, icon='FILE_3D')
+
+
+# ==============================================================================
+# REGISTRATION
+# ==============================================================================
 
 classes = (
     OBJECT_OT_delete_scene,
-    OBJECT_OT_load_stl_file,
-    OBJECT_OT_zoom_to_selected,
-    OBJECT_OT_split_loose_parts,
-    OBJECT_OT_join_and_cut_overlapping,
-    OBJECT_OT_join_collection_to_top,
-    VIEW3D_PT_overlap_selector,
+    OBJECT_OT_load_stl,
+    OBJECT_OT_zoom_selected_75,
+    OBJECT_OT_prepare_mesh,
+    OBJECT_OT_join_and_cut,
+    OBJECT_OT_join_collection,
+    OBJECT_OT_export_scene_stls,
+    VIEW3D_PT_appendage_splitter,
 )
 
 
@@ -667,73 +830,73 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
 
-    bpy.types.Scene.overlap_is_working = bpy.props.BoolProperty(
-        name="Is Working",
-        default=False,
-        options={'SKIP_SAVE'},
-        description="Internal flag indicating an operation is currently running"
-    )
-    bpy.types.Scene.overlap_status_message = bpy.props.StringProperty(
-        name="Status Message",
-        default="",
-        options={'SKIP_SAVE'},
-        description="Current operation status displayed in the UI panel"
-    )
-    bpy.types.Scene.overlap_split_obj = bpy.props.PointerProperty(
+    bpy.types.Scene.appendage_split_obj = bpy.props.PointerProperty(
         name="Object to Split",
         type=bpy.types.Object,
         poll=filter_mesh_objects,
-        description="Mesh object to separate into loose parts"
+        description="Mesh object to separate into loose parts",
     )
-    bpy.types.Scene.overlap_split_col_name = bpy.props.StringProperty(
-        name="Destination Collection",
+    bpy.types.Scene.appendage_prep_col_name = bpy.props.StringProperty(
+        name="Collection Name",
         default="main",
-        description="Name of the collection where separated parts will be placed"
+        description="Name of the collection where separated parts will be placed",
     )
-    bpy.types.Scene.overlap_join_name = bpy.props.StringProperty(
+    bpy.types.Scene.appendage_target_name = bpy.props.StringProperty(
         name="Target Name",
         default="Target_Mesh",
-        description="Name assigned to the joined target object"
+        description="Name assigned to the joined target mesh",
     )
-    bpy.types.Scene.overlap_target_col = bpy.props.PointerProperty(
+    bpy.types.Scene.appendage_target_col = bpy.props.PointerProperty(
         name="Collection",
         type=bpy.types.Collection,
-        description="Collection to search inside"
+        description="Collection containing parts to cut",
     )
-    bpy.types.Scene.overlap_target_obj = bpy.props.PointerProperty(
-        name="Target Object",
-        type=bpy.types.Object,
-        poll=filter_mesh_objects,
-        description="Joined target mesh used for Boolean cuts"
-    )
-    bpy.types.Scene.overlap_include_subcollections = bpy.props.BoolProperty(
+    bpy.types.Scene.appendage_include_subcollections = bpy.props.BoolProperty(
         name="Include Sub-Collections",
         default=True,
-        description="Also check objects inside nested child collections"
+        description="Also check objects inside nested child collections",
     )
-    bpy.types.Scene.overlap_boolean_solver = bpy.props.EnumProperty(
+    bpy.types.Scene.appendage_boolean_solver = bpy.props.EnumProperty(
         name="Boolean Solver",
         items=[
             ('EXACT', "Exact", "Best for clean, manifold meshes and complex intersections"),
             ('FAST', "Fast", "Faster solver; helpful if Exact leaves artifacts on non-manifold meshes"),
         ],
         default='EXACT',
-        description="Solver algorithm used for the Difference Boolean cut"
+        description="Solver algorithm used for the Difference Boolean cut",
     )
-    bpy.types.Scene.overlap_hide_target_after_cut = bpy.props.BoolProperty(
-        name="Hide Target After Cut",
-        default=True,
-        description="Automatically hide the Target Mesh in the viewport after applying the cut"
-    )
-    bpy.types.Scene.overlap_delete_empty_meshes = bpy.props.BoolProperty(
+    bpy.types.Scene.appendage_delete_empty_meshes = bpy.props.BoolProperty(
         name="Delete Empty Meshes",
         default=True,
-        description="Automatically delete objects that end up with zero vertices after a Boolean cut"
+        description="Automatically delete objects that end up with zero vertices after cutting",
     )
-    bpy.types.Scene.overlap_collection_join_name = bpy.props.StringProperty(
-        name="Joined Collection Name",
+    bpy.types.Scene.appendage_hide_target_after_cut = bpy.props.BoolProperty(
+        name="Hide Target After Cut",
+        default=True,
+        description="Automatically hide the Target Mesh in the viewport after cutting",
+    )
+    bpy.types.Scene.appendage_joined_col_name = bpy.props.StringProperty(
+        name="Joined Name",
         default="Joined_Collection",
-        description="Name assigned to the single object created when joining the collection"
+        description="Name assigned to the merged collection mesh",
+    )
+    bpy.types.Scene.appendage_export_include_hidden = bpy.props.BoolProperty(
+        name="Include Hidden Objects",
+        default=True,
+        description="Export hidden mesh objects (such as hidden target meshes) alongside visible ones",
+    )
+    bpy.types.Scene.appendage_fix_non_manifold = bpy.props.BoolProperty(
+        name="Fix Non-Manifold Edges",
+        default=False,
+        description="Iteratively remove wire/multi-face non-manifold edges, weld doubles, and cap simple loops before export",
+    )
+    bpy.types.Scene.appendage_is_working = bpy.props.BoolProperty(
+        name="Is Working",
+        default=False,
+    )
+    bpy.types.Scene.appendage_status_msg = bpy.props.StringProperty(
+        name="Status Message",
+        default="",
     )
 
 
@@ -741,18 +904,19 @@ def unregister():
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
 
-    del bpy.types.Scene.overlap_is_working
-    del bpy.types.Scene.overlap_status_message
-    del bpy.types.Scene.overlap_split_obj
-    del bpy.types.Scene.overlap_split_col_name
-    del bpy.types.Scene.overlap_join_name
-    del bpy.types.Scene.overlap_target_col
-    del bpy.types.Scene.overlap_target_obj
-    del bpy.types.Scene.overlap_include_subcollections
-    del bpy.types.Scene.overlap_boolean_solver
-    del bpy.types.Scene.overlap_hide_target_after_cut
-    del bpy.types.Scene.overlap_delete_empty_meshes
-    del bpy.types.Scene.overlap_collection_join_name
+    del bpy.types.Scene.appendage_split_obj
+    del bpy.types.Scene.appendage_prep_col_name
+    del bpy.types.Scene.appendage_target_name
+    del bpy.types.Scene.appendage_target_col
+    del bpy.types.Scene.appendage_include_subcollections
+    del bpy.types.Scene.appendage_boolean_solver
+    del bpy.types.Scene.appendage_delete_empty_meshes
+    del bpy.types.Scene.appendage_hide_target_after_cut
+    del bpy.types.Scene.appendage_joined_col_name
+    del bpy.types.Scene.appendage_export_include_hidden
+    del bpy.types.Scene.appendage_fix_non_manifold
+    del bpy.types.Scene.appendage_is_working
+    del bpy.types.Scene.appendage_status_msg
 
 
 if __name__ == "__main__":
