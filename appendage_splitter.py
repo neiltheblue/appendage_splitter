@@ -1,10 +1,10 @@
 bl_info = {
     "name": "Appendage Splitter",
     "author": "AI Assistant",
-    "version": (1, 6),
+    "version": (2, 0),
     "blender": (3, 0, 0),
-    "location": "View3D > Sidebar (N) > Appendage Splitter",
-    "description": "Splits STL meshes, carves overlapping appendages via Boolean cuts, repairs/remeshes non-manifold geometry, and exports individual STLs",
+    "location": "View3D > Sidebar (N) > Appendage Splitter & Boolean cutter",
+    "description": "Splits STL meshes, caps open shells into solid parts, carves overlapping appendages via Boolean cuts, includes a Boolean cutter tab, and exports individual STLs",
     "category": "Object",
 }
 
@@ -139,6 +139,80 @@ def count_non_manifold_edges_in_mesh(mesh_data):
     count = sum(1 for e in bm.edges if not e.is_manifold)
     bm.free()
     return count
+
+def solidify_open_shell_mesh(mesh_data):
+    """
+    Caps open boundary holes on a separated shell mesh and recalculates outward normals
+    so it behaves as a solid closed volume in downstream Boolean operations.
+    Returns the number of boundary edges capped.
+    """
+    bm = bmesh.new()
+    bm.from_mesh(mesh_data)
+
+    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=1e-5)
+    bmesh.ops.dissolve_degenerate(bm, dist=1e-6, edges=bm.edges[:])
+
+    wire_edges = [e for e in bm.edges if len(e.link_faces) == 0]
+    if wire_edges:
+        bmesh.ops.delete(bm, geom=wire_edges, context='EDGES')
+
+    loose_verts = [v for v in bm.verts if len(v.link_edges) == 0]
+    if loose_verts:
+        bmesh.ops.delete(bm, geom=loose_verts, context='VERTS')
+
+    boundary_edges = [e for e in bm.edges if len(e.link_faces) == 1]
+    initial_boundary_count = len(boundary_edges)
+
+    if boundary_edges:
+        visited = set()
+        for start_edge in list(boundary_edges):
+            if not start_edge.is_valid or start_edge in visited:
+                continue
+            loop_edges = []
+            stack = [start_edge]
+            while stack:
+                curr = stack.pop()
+                if curr in visited or not curr.is_valid:
+                    continue
+                visited.add(curr)
+                loop_edges.append(curr)
+                for v in curr.verts:
+                    for linked_e in v.link_edges:
+                        if linked_e not in visited and len(linked_e.link_faces) == 1:
+                            stack.append(linked_e)
+
+            loop_verts = {v for e in loop_edges for v in e.verts}
+            is_simple_loop = (
+                len(loop_edges) >= 3
+                and all(
+                    sum(1 for e in v.link_edges if e in loop_edges) == 2
+                    for v in loop_verts
+                )
+            )
+            if is_simple_loop:
+                try:
+                    bmesh.ops.contextual_create(bm, geom=loop_edges)
+                except Exception:
+                    pass
+
+        remaining_boundary = [e for e in bm.edges if e.is_valid and len(e.link_faces) == 1]
+        if remaining_boundary:
+            try:
+                bmesh.ops.holes_fill(bm, edges=remaining_boundary, sides=0)
+            except Exception:
+                pass
+
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    bm.normal_update()
+
+    final_boundary_count = sum(1 for e in bm.edges if len(e.link_faces) == 1)
+    capped_edges = max(0, initial_boundary_count - final_boundary_count)
+
+    bm.to_mesh(mesh_data)
+    mesh_data.update()
+    bm.free()
+
+    return capped_edges
 
 def repair_bmesh_safe(bm):
     """
@@ -352,7 +426,7 @@ class OBJECT_OT_zoom_selected_75(bpy.types.Operator):
         return {'FINISHED'}
 
 class OBJECT_OT_prepare_mesh(bpy.types.Operator):
-    """Splits the chosen mesh into loose parts, centers origins, moves to collection, and frames at 75%"""
+    """Splits the chosen mesh into loose parts, optionally caps open shells into solids, centers origins, and moves to collection"""
     bl_idname = "object.appendage_prepare_mesh"
     bl_label = "Split into Loose Parts"
     bl_options = {'REGISTER', 'UNDO'}
@@ -367,6 +441,7 @@ class OBJECT_OT_prepare_mesh(bpy.types.Operator):
         wm = context.window_manager
         obj = scene.appendage_split_obj
         col_name = scene.appendage_prep_col_name
+        make_solid = scene.appendage_make_parts_solid
 
         scene.appendage_is_working = True
         wm.progress_begin(0.0, 1.0)
@@ -387,11 +462,33 @@ class OBJECT_OT_prepare_mesh(bpy.types.Operator):
 
             split_parts = [o for o in context.selected_objects if o.type == 'MESH']
 
-            update_ui_progress(context, wm, "Centering origins on parts...", 0.50)
+            capped_parts_count = 0
+            if make_solid and split_parts:
+                total_parts = len(split_parts)
+                for idx, part in enumerate(split_parts):
+                    if idx % 5 == 0:
+                        frac = 0.25 + 0.35 * (idx / max(1, total_parts))
+                        update_ui_progress(
+                            context,
+                            wm,
+                            f"Capping open shells ({idx + 1}/{total_parts})...",
+                            frac,
+                        )
+                    if part.data.users > 1:
+                        part.data = part.data.copy()
+                    capped_edges = solidify_open_shell_mesh(part.data)
+                    if capped_edges > 0:
+                        capped_parts_count += 1
+
+            update_ui_progress(context, wm, "Centering origins on parts...", 0.65)
             if split_parts:
+                bpy.ops.object.select_all(action='DESELECT')
+                for part in split_parts:
+                    part.select_set(True)
+                context.view_layer.objects.active = split_parts[0]
                 bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='MEDIAN')
 
-            update_ui_progress(context, wm, f"Moving {len(split_parts)} parts to '{col_name}'...", 0.75)
+            update_ui_progress(context, wm, f"Moving {len(split_parts)} parts to '{col_name}'...", 0.85)
             target_col = get_or_create_collection(col_name)
             for part in split_parts:
                 move_object_to_collection(part, target_col)
@@ -399,10 +496,13 @@ class OBJECT_OT_prepare_mesh(bpy.types.Operator):
             scene.appendage_target_col = target_col
             scene.appendage_split_obj = None
 
-            update_ui_progress(context, wm, "Framing viewport...", 0.95)
+            update_ui_progress(context, wm, "Framing viewport...", 0.96)
             frame_viewport_75(context, use_selected=False)
 
-            self.report({'INFO'}, f"Split into {len(split_parts)} part(s) inside '{target_col.name}'.")
+            msg = f"Split into {len(split_parts)} part(s) inside '{target_col.name}'"
+            if make_solid:
+                msg += f" (capped {capped_parts_count} open shell(s))"
+            self.report({'INFO'}, msg + ".")
             return {'FINISHED'}
         finally:
             wm.progress_end()
@@ -669,7 +769,6 @@ class OBJECT_OT_export_scene_stls(bpy.types.Operator):
                         if obj.data.users > 1:
                             obj.data = obj.data.copy()
 
-                    # Step A: Safe BMesh cleanup
                     if fix_non_manifold:
                         bm_repair = bmesh.new()
                         bm_repair.from_mesh(obj.data)
@@ -678,7 +777,6 @@ class OBJECT_OT_export_scene_stls(bpy.types.Operator):
                         obj.data.update()
                         bm_repair.free()
 
-                    # Step B: Voxel Remesh for 100% watertight manifold output
                     if use_voxel_remesh:
                         update_ui_progress(
                             context,
@@ -691,7 +789,6 @@ class OBJECT_OT_export_scene_stls(bpy.types.Operator):
                     nm_after_total += count_non_manifold_edges_in_mesh(obj.data)
                     depsgraph.update()
 
-                    # Step C: Evaluate world-space mesh and write Binary STL
                     eval_obj = obj.evaluated_get(depsgraph)
                     eval_mesh = eval_obj.to_mesh()
 
@@ -728,8 +825,129 @@ class OBJECT_OT_export_scene_stls(bpy.types.Operator):
             scene.appendage_is_working = False
             scene.appendage_status_msg = ""
 
+class OBJECT_OT_boolean_cutter_join(bpy.types.Operator):
+    """Joins selected mesh objects, moves the joined mesh to the root Scene Collection, and renames it"""
+    bl_idname = "object.appendage_boolean_cutter_join"
+    bl_label = "Join & Move to Root"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        selected_meshes = [o for o in context.selected_objects if o.type == 'MESH']
+        return len(selected_meshes) > 0 and not context.scene.appendage_is_working
+
+    def execute(self, context):
+        scene = context.scene
+        joined_name = scene.bool_cutter_join_name.strip() or "Joined_Item"
+
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        selected_meshes = [o for o in context.selected_objects if o.type == 'MESH']
+        if not selected_meshes:
+            self.report({'WARNING'}, "No mesh objects selected.")
+            return {'CANCELLED'}
+
+        bpy.ops.object.select_all(action='DESELECT')
+        for m in selected_meshes:
+            if m.hide_viewport:
+                m.hide_viewport = False
+            if m.hide_get():
+                m.hide_set(False)
+            m.select_set(True)
+
+        active_obj = context.view_layer.objects.active
+        if active_obj not in selected_meshes:
+            active_obj = selected_meshes[0]
+        context.view_layer.objects.active = active_obj
+
+        if len(selected_meshes) > 1:
+            bpy.ops.object.join()
+
+        joined_obj = context.view_layer.objects.active
+        joined_obj.name = joined_name
+        if joined_obj.data:
+            joined_obj.data.name = joined_name
+
+        move_object_to_scene_root(joined_obj)
+
+        bpy.ops.object.select_all(action='DESELECT')
+        joined_obj.select_set(True)
+        context.view_layer.objects.active = joined_obj
+
+        self.report({'INFO'}, f"Joined {len(selected_meshes)} item(s) into '{joined_obj.name}' at scene root.")
+        return {'FINISHED'}
+
+class OBJECT_OT_boolean_cutter_apply(bpy.types.Operator):
+    """Performs a Boolean Difference to remove the Cut Item from the Main Item"""
+    bl_idname = "object.appendage_boolean_cutter_apply"
+    bl_label = "Cut Main Item"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        scene = context.scene
+        main_obj = scene.bool_cutter_main_obj
+        cut_obj = scene.bool_cutter_cut_obj
+        return (
+            main_obj is not None
+            and cut_obj is not None
+            and main_obj.type == 'MESH'
+            and cut_obj.type == 'MESH'
+            and main_obj != cut_obj
+            and not scene.appendage_is_working
+        )
+
+    def execute(self, context):
+        scene = context.scene
+        main_obj = scene.bool_cutter_main_obj
+        cut_obj = scene.bool_cutter_cut_obj
+        solver = scene.bool_cutter_solver
+        hide_cut = scene.bool_cutter_hide_cut_obj
+
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        orig_main_hide_vp = main_obj.hide_viewport
+        orig_main_hide_get = main_obj.hide_get()
+        if orig_main_hide_vp:
+            main_obj.hide_viewport = False
+        if orig_main_hide_get:
+            main_obj.hide_set(False)
+
+        if main_obj.data.users > 1:
+            main_obj.data = main_obj.data.copy()
+
+        bpy.ops.object.select_all(action='DESELECT')
+        main_obj.select_set(True)
+        context.view_layer.objects.active = main_obj
+
+        mod = main_obj.modifiers.new(name="Boolean_Cutter_Diff", type='BOOLEAN')
+        mod.operation = 'DIFFERENCE'
+        mod.object = cut_obj
+        mod.solver = solver
+
+        try:
+            bpy.ops.object.modifier_apply(modifier=mod.name)
+        except RuntimeError as e:
+            main_obj.modifiers.remove(mod)
+            main_obj.hide_viewport = orig_main_hide_vp
+            main_obj.hide_set(orig_main_hide_get)
+            self.report({'ERROR'}, f"Boolean cut failed: {e}")
+            return {'CANCELLED'}
+
+        if hide_cut:
+            cut_obj.hide_set(True)
+
+        bpy.ops.object.select_all(action='DESELECT')
+        main_obj.select_set(True)
+        context.view_layer.objects.active = main_obj
+
+        self.report({'INFO'}, f"Removed '{cut_obj.name}' from '{main_obj.name}'.")
+        return {'FINISHED'}
+
 # ==============================================================================
-# UI PANEL
+# UI PANELS
 # ==============================================================================
 
 class VIEW3D_PT_appendage_splitter(bpy.types.Panel):
@@ -771,6 +989,7 @@ class VIEW3D_PT_appendage_splitter(bpy.types.Panel):
         col_prep = box_prep.column(align=True)
         col_prep.prop(scene, "appendage_split_obj", text="Object")
         col_prep.prop(scene, "appendage_prep_col_name", text="Collection")
+        box_prep.prop(scene, "appendage_make_parts_solid", text="Make Parts Solid (Cap Holes)")
 
         row_prep = box_prep.row()
         row_prep.scale_y = 1.25
@@ -824,6 +1043,53 @@ class VIEW3D_PT_appendage_splitter(bpy.types.Panel):
         btn_exp_text = "Working..." if scene.appendage_is_working else "Export All Objects as STL"
         row_exp.operator("object.appendage_export_scene_stls", text=btn_exp_text, icon='FILE_3D')
 
+class VIEW3D_PT_boolean_cutter(bpy.types.Panel):
+    """Creates the Boolean cutter Panel in a second 3D Viewport N-Panel tab"""
+    bl_label = "Boolean cutter"
+    bl_idname = "VIEW3D_PT_boolean_cutter"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'Boolean cutter'
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+
+        # --- SECTION 1: Join & Prepare Selected ---
+        box_join = layout.box()
+        box_join.label(text="1. Join Selected to Root", icon='AUTOMERGE_ON')
+        box_join.prop(scene, "bool_cutter_join_name", text="Name")
+
+        row_join = box_join.row()
+        row_join.scale_y = 1.25
+        row_join.operator("object.appendage_boolean_cutter_join", icon='OUTLINER_OB_MESH')
+
+        layout.separator()
+
+        # --- SECTION 2: Boolean Difference ---
+        box = layout.box()
+        box.label(text="2. Boolean Difference", icon='MOD_BOOLEAN')
+
+        col = box.column(align=True)
+        col.prop(scene, "bool_cutter_main_obj", text="Main Item")
+        col.prop(scene, "bool_cutter_cut_obj", text="Cut Item")
+        col.prop(scene, "bool_cutter_solver", text="Solver")
+
+        box.prop(scene, "bool_cutter_hide_cut_obj", text="Hide Cut Item After Cut")
+
+        if (
+            scene.bool_cutter_main_obj is not None
+            and scene.bool_cutter_cut_obj is not None
+            and scene.bool_cutter_main_obj == scene.bool_cutter_cut_obj
+        ):
+            warn_box = box.box()
+            warn_box.alert = True
+            warn_box.label(text="Main Item and Cut Item must be different.", icon='ERROR')
+
+        row = box.row()
+        row.scale_y = 1.35
+        row.operator("object.appendage_boolean_cutter_apply", icon='SELECT_SUBTRACT')
+
 # ==============================================================================
 # REGISTRATION
 # ==============================================================================
@@ -836,7 +1102,10 @@ classes = (
     OBJECT_OT_join_and_cut,
     OBJECT_OT_join_collection,
     OBJECT_OT_export_scene_stls,
+    OBJECT_OT_boolean_cutter_join,
+    OBJECT_OT_boolean_cutter_apply,
     VIEW3D_PT_appendage_splitter,
+    VIEW3D_PT_boolean_cutter,
 )
 
 def register():
@@ -853,6 +1122,11 @@ def register():
         name="Collection Name",
         default="main",
         description="Name of the collection where separated parts will be placed",
+    )
+    bpy.types.Scene.appendage_make_parts_solid = bpy.props.BoolProperty(
+        name="Make Parts Solid (Cap Holes)",
+        default=True,
+        description="Cap open boundary loops and recalculate outward normals on each separated part so open shells become solid volumes",
     )
     bpy.types.Scene.appendage_target_name = bpy.props.StringProperty(
         name="Target Name",
@@ -925,6 +1199,37 @@ def register():
         name="Status Message",
         default="",
     )
+    bpy.types.Scene.bool_cutter_join_name = bpy.props.StringProperty(
+        name="Name",
+        default="Joined_Item",
+        description="Name assigned to the joined mesh moved to the scene root",
+    )
+    bpy.types.Scene.bool_cutter_main_obj = bpy.props.PointerProperty(
+        name="Main Item",
+        type=bpy.types.Object,
+        poll=filter_mesh_objects,
+        description="Base mesh object to be cut",
+    )
+    bpy.types.Scene.bool_cutter_cut_obj = bpy.props.PointerProperty(
+        name="Cut Item",
+        type=bpy.types.Object,
+        poll=filter_mesh_objects,
+        description="Mesh object whose volume will be subtracted from the Main Item",
+    )
+    bpy.types.Scene.bool_cutter_solver = bpy.props.EnumProperty(
+        name="Solver",
+        items=[
+            ('EXACT', "Exact", "Best for clean, manifold meshes and complex intersections"),
+            ('FAST', "Fast", "Faster solver; helpful if Exact leaves artifacts on non-manifold meshes"),
+        ],
+        default='EXACT',
+        description="Boolean solver algorithm used for the Difference cut",
+    )
+    bpy.types.Scene.bool_cutter_hide_cut_obj = bpy.props.BoolProperty(
+        name="Hide Cut Item After Cut",
+        default=True,
+        description="Automatically hide the Cut Item in the viewport after applying the Boolean cut",
+    )
 
 def unregister():
     for cls in reversed(classes):
@@ -932,6 +1237,7 @@ def unregister():
 
     del bpy.types.Scene.appendage_split_obj
     del bpy.types.Scene.appendage_prep_col_name
+    del bpy.types.Scene.appendage_make_parts_solid
     del bpy.types.Scene.appendage_target_name
     del bpy.types.Scene.appendage_target_col
     del bpy.types.Scene.appendage_include_subcollections
@@ -945,6 +1251,11 @@ def unregister():
     del bpy.types.Scene.appendage_voxel_size
     del bpy.types.Scene.appendage_is_working
     del bpy.types.Scene.appendage_status_msg
+    del bpy.types.Scene.bool_cutter_join_name
+    del bpy.types.Scene.bool_cutter_main_obj
+    del bpy.types.Scene.bool_cutter_cut_obj
+    del bpy.types.Scene.bool_cutter_solver
+    del bpy.types.Scene.bool_cutter_hide_cut_obj
 
 if __name__ == "__main__":
     register()
