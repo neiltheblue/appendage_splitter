@@ -1,10 +1,10 @@
 bl_info = {
     "name": "Appendage Splitter",
     "author": "AI Assistant",
-    "version": (2, 0),
+    "version": (2, 2),
     "blender": (3, 0, 0),
-    "location": "View3D > Sidebar (N) > Appendage Splitter & Boolean cutter",
-    "description": "Splits STL meshes, caps open shells into solid parts, carves overlapping appendages via Boolean cuts, includes a Boolean cutter tab, and exports individual STLs",
+    "location": "View3D > Sidebar (N) > Appendage Splitter / Mesh Tools",
+    "description": "Splits STL meshes, caps open shells into solid parts, carves overlapping appendages via Boolean cuts, scales/joins/cuts meshes, and exports STLs",
     "category": "Object",
 }
 
@@ -328,7 +328,7 @@ def write_binary_stl(filepath, bm):
             )
 
 # ==============================================================================
-# OPERATORS
+# OPERATORS - TAB 1: APPENDAGE SPLITTER
 # ==============================================================================
 
 class OBJECT_OT_delete_scene(bpy.types.Operator):
@@ -692,11 +692,91 @@ class OBJECT_OT_join_collection(bpy.types.Operator):
         self.report({'INFO'}, f"Joined {len(meshes)} mesh(es) into '{joined_obj.name}' at scene root.")
         return {'FINISHED'}
 
+class OBJECT_OT_repair_individual_item(bpy.types.Operator):
+    """Applies non-manifold edge repair and/or Voxel Remesh directly to a single selected object"""
+    bl_idname = "object.appendage_repair_individual"
+    bl_label = "Repair / Remesh Item"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        scene = context.scene
+        obj = scene.appendage_repair_target_obj
+        return (
+            obj is not None
+            and obj.type == 'MESH'
+            and (scene.appendage_fix_non_manifold or scene.appendage_use_voxel_remesh)
+            and not scene.appendage_is_working
+        )
+
+    def execute(self, context):
+        scene = context.scene
+        wm = context.window_manager
+        obj = scene.appendage_repair_target_obj
+        fix_non_manifold = scene.appendage_fix_non_manifold
+        use_voxel_remesh = scene.appendage_use_voxel_remesh
+        voxel_size = scene.appendage_voxel_size
+
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        scene.appendage_is_working = True
+        wm.progress_begin(0.0, 1.0)
+
+        orig_hide_vp = obj.hide_viewport
+        orig_hide_get = obj.hide_get()
+
+        try:
+            if orig_hide_vp:
+                obj.hide_viewport = False
+            if orig_hide_get:
+                obj.hide_set(False)
+
+            bpy.ops.object.select_all(action='DESELECT')
+            obj.select_set(True)
+            context.view_layer.objects.active = obj
+
+            nm_before = count_non_manifold_edges_in_mesh(obj.data)
+
+            if obj.data.users > 1:
+                obj.data = obj.data.copy()
+
+            if fix_non_manifold:
+                update_ui_progress(context, wm, f"Fixing non-manifold edges on '{obj.name}'...", 0.30)
+                bm_repair = bmesh.new()
+                bm_repair.from_mesh(obj.data)
+                repair_bmesh_safe(bm_repair)
+                bm_repair.to_mesh(obj.data)
+                obj.data.update()
+                bm_repair.free()
+
+            if use_voxel_remesh:
+                update_ui_progress(context, wm, f"Voxel remeshing '{obj.name}'...", 0.70)
+                apply_voxel_remesh(context, obj, voxel_size)
+
+            nm_after = count_non_manifold_edges_in_mesh(obj.data)
+            update_ui_progress(context, wm, "Finalizing mesh...", 0.98)
+
+            self.report(
+                {'INFO'},
+                f"Repaired '{obj.name}' (non-manifold edges: {nm_before} -> {nm_after}).",
+            )
+            return {'FINISHED'}
+        except Exception as e:
+            self.report({'ERROR'}, f"Mesh repair failed on '{obj.name}': {e}")
+            return {'CANCELLED'}
+        finally:
+            obj.hide_viewport = orig_hide_vp
+            obj.hide_set(orig_hide_get)
+            wm.progress_end()
+            scene.appendage_is_working = False
+            scene.appendage_status_msg = ""
+
 class OBJECT_OT_export_scene_stls(bpy.types.Operator):
-    """Selects each mesh in the scene individually, optionally repairs/remeshes non-manifold geometry, and exports as <Name>.stl"""
+    """Selects each mesh in the scene individually and exports it as <Name>.stl"""
     bl_idname = "object.appendage_export_scene_stls"
     bl_label = "Export All Objects as STL"
-    bl_options = {'REGISTER', 'UNDO'}
+    bl_options = {'REGISTER'}
 
     directory: bpy.props.StringProperty(subtype='DIR_PATH')
 
@@ -719,9 +799,6 @@ class OBJECT_OT_export_scene_stls(bpy.types.Operator):
         scene = context.scene
         wm = context.window_manager
         include_hidden = scene.appendage_export_include_hidden
-        fix_non_manifold = scene.appendage_fix_non_manifold
-        use_voxel_remesh = scene.appendage_use_voxel_remesh
-        voxel_size = scene.appendage_voxel_size
 
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
@@ -739,8 +816,6 @@ class OBJECT_OT_export_scene_stls(bpy.types.Operator):
         wm.progress_begin(0.0, 1.0)
 
         exported_count = 0
-        nm_before_total = 0
-        nm_after_total = 0
         used_filenames = set()
 
         try:
@@ -749,7 +824,7 @@ class OBJECT_OT_export_scene_stls(bpy.types.Operator):
 
             for idx, obj in enumerate(mesh_objects):
                 frac = idx / max(1, total)
-                update_ui_progress(context, wm, f"Processing {idx + 1}/{total}: {obj.name}...", frac)
+                update_ui_progress(context, wm, f"Exporting {idx + 1}/{total}: {obj.name}...", frac)
 
                 orig_hide_vp = obj.hide_viewport
                 orig_hide_get = obj.hide_get()
@@ -762,32 +837,6 @@ class OBJECT_OT_export_scene_stls(bpy.types.Operator):
                     bpy.ops.object.select_all(action='DESELECT')
                     obj.select_set(True)
                     context.view_layer.objects.active = obj
-
-                    nm_before_total += count_non_manifold_edges_in_mesh(obj.data)
-
-                    if use_voxel_remesh or fix_non_manifold:
-                        if obj.data.users > 1:
-                            obj.data = obj.data.copy()
-
-                    if fix_non_manifold:
-                        bm_repair = bmesh.new()
-                        bm_repair.from_mesh(obj.data)
-                        repair_bmesh_safe(bm_repair)
-                        bm_repair.to_mesh(obj.data)
-                        obj.data.update()
-                        bm_repair.free()
-
-                    if use_voxel_remesh:
-                        update_ui_progress(
-                            context,
-                            wm,
-                            f"Voxel remeshing {idx + 1}/{total}: {obj.name}...",
-                            frac + (0.5 / max(1, total)),
-                        )
-                        apply_voxel_remesh(context, obj, voxel_size)
-
-                    nm_after_total += count_non_manifold_edges_in_mesh(obj.data)
-                    depsgraph.update()
 
                     eval_obj = obj.evaluated_get(depsgraph)
                     eval_mesh = eval_obj.to_mesh()
@@ -817,17 +866,20 @@ class OBJECT_OT_export_scene_stls(bpy.types.Operator):
                     obj.hide_viewport = orig_hide_vp
                     obj.hide_set(orig_hide_get)
 
-            msg = f"Exported {exported_count} STL file(s) (non-manifold edges: {nm_before_total} -> {nm_after_total})."
-            self.report({'INFO'}, msg)
+            self.report({'INFO'}, f"Exported {exported_count} STL file(s).")
             return {'FINISHED'}
         finally:
             wm.progress_end()
             scene.appendage_is_working = False
             scene.appendage_status_msg = ""
 
-class OBJECT_OT_boolean_cutter_join(bpy.types.Operator):
-    """Joins selected mesh objects, moves the joined mesh to the root Scene Collection, and renames it"""
-    bl_idname = "object.appendage_boolean_cutter_join"
+# ==============================================================================
+# OPERATORS - TAB 2: MESH TOOLS (SCALE, JOIN & BOOLEAN CUTTER)
+# ==============================================================================
+
+class OBJECT_OT_mesh_tools_join_root(bpy.types.Operator):
+    """Joins selected mesh objects, moves the result to the root Scene Collection, and renames it"""
+    bl_idname = "object.mesh_tools_join_root"
     bl_label = "Join & Move to Root"
     bl_options = {'REGISTER', 'UNDO'}
 
@@ -838,49 +890,89 @@ class OBJECT_OT_boolean_cutter_join(bpy.types.Operator):
 
     def execute(self, context):
         scene = context.scene
-        joined_name = scene.bool_cutter_join_name.strip() or "Joined_Item"
+        new_name = scene.bool_cutter_joined_name.strip() or "Joined_Item"
 
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
 
         selected_meshes = [o for o in context.selected_objects if o.type == 'MESH']
-        if not selected_meshes:
-            self.report({'WARNING'}, "No mesh objects selected.")
-            return {'CANCELLED'}
-
         bpy.ops.object.select_all(action='DESELECT')
         for m in selected_meshes:
-            if m.hide_viewport:
-                m.hide_viewport = False
-            if m.hide_get():
-                m.hide_set(False)
             m.select_set(True)
-
-        active_obj = context.view_layer.objects.active
-        if active_obj not in selected_meshes:
-            active_obj = selected_meshes[0]
-        context.view_layer.objects.active = active_obj
+        context.view_layer.objects.active = selected_meshes[0]
 
         if len(selected_meshes) > 1:
             bpy.ops.object.join()
 
         joined_obj = context.view_layer.objects.active
-        joined_obj.name = joined_name
+        joined_obj.name = new_name
         if joined_obj.data:
-            joined_obj.data.name = joined_name
+            joined_obj.data.name = new_name
 
         move_object_to_scene_root(joined_obj)
 
-        bpy.ops.object.select_all(action='DESELECT')
-        joined_obj.select_set(True)
-        context.view_layer.objects.active = joined_obj
-
-        self.report({'INFO'}, f"Joined {len(selected_meshes)} item(s) into '{joined_obj.name}' at scene root.")
+        self.report(
+            {'INFO'},
+            f"Joined {len(selected_meshes)} object(s) into '{joined_obj.name}' at scene root.",
+        )
         return {'FINISHED'}
 
-class OBJECT_OT_boolean_cutter_apply(bpy.types.Operator):
-    """Performs a Boolean Difference to remove the Cut Item from the Main Item"""
-    bl_idname = "object.appendage_boolean_cutter_apply"
+class OBJECT_OT_mesh_tools_uniform_scale(bpy.types.Operator):
+    """Scales the chosen object equally along X, Y, and Z by the specified factor"""
+    bl_idname = "object.mesh_tools_uniform_scale"
+    bl_label = "Apply Uniform Scale"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        scene = context.scene
+        obj = scene.mesh_tools_scale_obj
+        return (
+            obj is not None
+            and obj.type == 'MESH'
+            and scene.mesh_tools_scale_factor > 0.0
+            and not scene.appendage_is_working
+        )
+
+    def execute(self, context):
+        scene = context.scene
+        obj = scene.mesh_tools_scale_obj
+        factor = scene.mesh_tools_scale_factor
+        apply_transform = scene.mesh_tools_apply_scale_transform
+
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        orig_hide_vp = obj.hide_viewport
+        orig_hide_get = obj.hide_get()
+        if orig_hide_vp:
+            obj.hide_viewport = False
+        if orig_hide_get:
+            obj.hide_set(False)
+
+        try:
+            bpy.ops.object.select_all(action='DESELECT')
+            obj.select_set(True)
+            context.view_layer.objects.active = obj
+
+            obj.scale = (
+                obj.scale.x * factor,
+                obj.scale.y * factor,
+                obj.scale.z * factor,
+            )
+
+            if apply_transform:
+                bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+
+            self.report({'INFO'}, f"Scaled '{obj.name}' uniformly by {factor:.4f}x.")
+            return {'FINISHED'}
+        finally:
+            obj.hide_viewport = orig_hide_vp
+            obj.hide_set(orig_hide_get)
+
+class OBJECT_OT_mesh_tools_diff(bpy.types.Operator):
+    """Applies a Boolean Difference modifier to subtract the Cut Item from the Main Item"""
+    bl_idname = "object.mesh_tools_apply_diff"
     bl_label = "Cut Main Item"
     bl_options = {'REGISTER', 'UNDO'}
 
@@ -892,14 +984,15 @@ class OBJECT_OT_boolean_cutter_apply(bpy.types.Operator):
         return (
             main_obj is not None
             and cut_obj is not None
+            and main_obj != cut_obj
             and main_obj.type == 'MESH'
             and cut_obj.type == 'MESH'
-            and main_obj != cut_obj
             and not scene.appendage_is_working
         )
 
     def execute(self, context):
         scene = context.scene
+        wm = context.window_manager
         main_obj = scene.bool_cutter_main_obj
         cut_obj = scene.bool_cutter_cut_obj
         solver = scene.bool_cutter_solver
@@ -908,43 +1001,46 @@ class OBJECT_OT_boolean_cutter_apply(bpy.types.Operator):
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
 
-        orig_main_hide_vp = main_obj.hide_viewport
-        orig_main_hide_get = main_obj.hide_get()
-        if orig_main_hide_vp:
-            main_obj.hide_viewport = False
-        if orig_main_hide_get:
-            main_obj.hide_set(False)
-
-        if main_obj.data.users > 1:
-            main_obj.data = main_obj.data.copy()
-
-        bpy.ops.object.select_all(action='DESELECT')
-        main_obj.select_set(True)
-        context.view_layer.objects.active = main_obj
-
-        mod = main_obj.modifiers.new(name="Boolean_Cutter_Diff", type='BOOLEAN')
-        mod.operation = 'DIFFERENCE'
-        mod.object = cut_obj
-        mod.solver = solver
+        scene.appendage_is_working = True
+        wm.progress_begin(0.0, 1.0)
 
         try:
-            bpy.ops.object.modifier_apply(modifier=mod.name)
-        except RuntimeError as e:
-            main_obj.modifiers.remove(mod)
-            main_obj.hide_viewport = orig_main_hide_vp
-            main_obj.hide_set(orig_main_hide_get)
-            self.report({'ERROR'}, f"Boolean cut failed: {e}")
-            return {'CANCELLED'}
+            update_ui_progress(context, wm, f"Cutting '{main_obj.name}' with '{cut_obj.name}'...", 0.40)
 
-        if hide_cut:
-            cut_obj.hide_set(True)
+            if main_obj.data.users > 1:
+                main_obj.data = main_obj.data.copy()
 
-        bpy.ops.object.select_all(action='DESELECT')
-        main_obj.select_set(True)
-        context.view_layer.objects.active = main_obj
+            if main_obj.hide_viewport:
+                main_obj.hide_viewport = False
+            if main_obj.hide_get():
+                main_obj.hide_set(False)
 
-        self.report({'INFO'}, f"Removed '{cut_obj.name}' from '{main_obj.name}'.")
-        return {'FINISHED'}
+            bpy.ops.object.select_all(action='DESELECT')
+            main_obj.select_set(True)
+            context.view_layer.objects.active = main_obj
+
+            mod = main_obj.modifiers.new(name="Boolean_Cutter_Diff", type='BOOLEAN')
+            mod.operation = 'DIFFERENCE'
+            mod.object = cut_obj
+            mod.solver = solver
+
+            try:
+                bpy.ops.object.modifier_apply(modifier=mod.name)
+            except RuntimeError as e:
+                main_obj.modifiers.remove(mod)
+                self.report({'ERROR'}, f"Boolean Difference failed: {e}")
+                return {'CANCELLED'}
+
+            update_ui_progress(context, wm, "Finalizing cut...", 0.95)
+            if hide_cut:
+                cut_obj.hide_set(True)
+
+            self.report({'INFO'}, f"Subtracted '{cut_obj.name}' from '{main_obj.name}'.")
+            return {'FINISHED'}
+        finally:
+            wm.progress_end()
+            scene.appendage_is_working = False
+            scene.appendage_status_msg = ""
 
 # ==============================================================================
 # UI PANELS
@@ -1028,47 +1124,82 @@ class VIEW3D_PT_appendage_splitter(bpy.types.Panel):
 
         layout.separator()
 
-        # --- SECTION 4: Export Scene STLs ---
-        box_export = layout.box()
-        box_export.label(text="4. Export Scene STLs", icon='EXPORT')
-        box_export.prop(scene, "appendage_export_include_hidden", text="Include Hidden Objects")
-        box_export.prop(scene, "appendage_fix_non_manifold", text="Fix Non-Manifold Edges")
-        box_export.prop(scene, "appendage_use_voxel_remesh", text="Voxel Remesh (100% Watertight)")
+        # --- SECTION 4: Repair & Remesh Item ---
+        box_repair = layout.box()
+        box_repair.label(text="4. Repair & Remesh Item", icon='MOD_REMESH')
+        box_repair.prop(scene, "appendage_repair_target_obj", text="Object")
+        box_repair.prop(scene, "appendage_fix_non_manifold", text="Fix Non-Manifold Edges")
+        box_repair.prop(scene, "appendage_use_voxel_remesh", text="Voxel Remesh (100% Watertight)")
 
         if scene.appendage_use_voxel_remesh:
-            box_export.prop(scene, "appendage_voxel_size", text="Voxel Size")
+            box_repair.prop(scene, "appendage_voxel_size", text="Voxel Size")
+
+        row_rep = box_repair.row()
+        row_rep.scale_y = 1.25
+        btn_rep_text = "Working..." if scene.appendage_is_working else "Apply Repair / Remesh"
+        row_rep.operator("object.appendage_repair_individual", text=btn_rep_text, icon='CHECKMARK')
+
+        layout.separator()
+
+        # --- SECTION 5: Export Scene STLs ---
+        box_export = layout.box()
+        box_export.label(text="5. Export Scene STLs", icon='EXPORT')
+        box_export.prop(scene, "appendage_export_include_hidden", text="Include Hidden Objects")
 
         row_exp = box_export.row()
         row_exp.scale_y = 1.3
         btn_exp_text = "Working..." if scene.appendage_is_working else "Export All Objects as STL"
         row_exp.operator("object.appendage_export_scene_stls", text=btn_exp_text, icon='FILE_3D')
 
-class VIEW3D_PT_boolean_cutter(bpy.types.Panel):
-    """Creates the Boolean cutter Panel in a second 3D Viewport N-Panel tab"""
-    bl_label = "Boolean cutter"
-    bl_idname = "VIEW3D_PT_boolean_cutter"
+class VIEW3D_PT_mesh_tools(bpy.types.Panel):
+    """Creates the Mesh Tools Panel (Join, Uniform Scale & Boolean Cutter) in the 3D Viewport N-Panel"""
+    bl_label = "Mesh Tools"
+    bl_idname = "VIEW3D_PT_mesh_tools"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = 'Boolean cutter'
+    bl_category = 'Mesh Tools'
 
     def draw(self, context):
         layout = self.layout
         scene = context.scene
 
-        # --- SECTION 1: Join & Prepare Selected ---
+        if scene.appendage_is_working:
+            status_box = layout.box()
+            status_box.alert = True
+            status_box.label(
+                text=scene.appendage_status_msg or "Working...",
+                icon='SORTTIME',
+            )
+
+        # --- SECTION 1: Join Selected to Root ---
         box_join = layout.box()
-        box_join.label(text="1. Join Selected to Root", icon='AUTOMERGE_ON')
-        box_join.prop(scene, "bool_cutter_join_name", text="Name")
+        box_join.label(text="1. Join Selected to Root", icon='OUTLINER_OB_MESH')
+        box_join.prop(scene, "bool_cutter_joined_name", text="Name")
 
         row_join = box_join.row()
         row_join.scale_y = 1.25
-        row_join.operator("object.appendage_boolean_cutter_join", icon='OUTLINER_OB_MESH')
+        row_join.operator("object.mesh_tools_join_root", icon='AUTOMERGE_ON')
 
         layout.separator()
 
-        # --- SECTION 2: Boolean Difference ---
+        # --- SECTION 2: Uniform Scale ---
+        box_scale = layout.box()
+        box_scale.label(text="2. Uniform Scale", icon='FULLSCREEN_ENTER')
+        col_scale = box_scale.column(align=True)
+        col_scale.prop(scene, "mesh_tools_scale_obj", text="Item")
+        col_scale.prop(scene, "mesh_tools_scale_factor", text="Scale Factor")
+
+        box_scale.prop(scene, "mesh_tools_apply_scale_transform", text="Apply Scale to Mesh Data")
+
+        row_scale = box_scale.row()
+        row_scale.scale_y = 1.25
+        row_scale.operator("object.mesh_tools_uniform_scale", icon='OBJECT_ORIGIN')
+
+        layout.separator()
+
+        # --- SECTION 3: Boolean Difference ---
         box = layout.box()
-        box.label(text="2. Boolean Difference", icon='MOD_BOOLEAN')
+        box.label(text="3. Boolean Difference", icon='MOD_BOOLEAN')
 
         col = box.column(align=True)
         col.prop(scene, "bool_cutter_main_obj", text="Main Item")
@@ -1082,13 +1213,14 @@ class VIEW3D_PT_boolean_cutter(bpy.types.Panel):
             and scene.bool_cutter_cut_obj is not None
             and scene.bool_cutter_main_obj == scene.bool_cutter_cut_obj
         ):
-            warn_box = box.box()
-            warn_box.alert = True
-            warn_box.label(text="Main Item and Cut Item must be different.", icon='ERROR')
+            warn_row = box.row()
+            warn_row.alert = True
+            warn_row.label(text="Main Item and Cut Item must differ.", icon='ERROR')
 
-        row = box.row()
-        row.scale_y = 1.35
-        row.operator("object.appendage_boolean_cutter_apply", icon='SELECT_SUBTRACT')
+        row_btn = box.row()
+        row_btn.scale_y = 1.3
+        btn_text = "Working..." if scene.appendage_is_working else "Cut Main Item"
+        row_btn.operator("object.mesh_tools_apply_diff", text=btn_text, icon='SELECT_SUBTRACT')
 
 # ==============================================================================
 # REGISTRATION
@@ -1101,17 +1233,20 @@ classes = (
     OBJECT_OT_prepare_mesh,
     OBJECT_OT_join_and_cut,
     OBJECT_OT_join_collection,
+    OBJECT_OT_repair_individual_item,
     OBJECT_OT_export_scene_stls,
-    OBJECT_OT_boolean_cutter_join,
-    OBJECT_OT_boolean_cutter_apply,
+    OBJECT_OT_mesh_tools_join_root,
+    OBJECT_OT_mesh_tools_uniform_scale,
+    OBJECT_OT_mesh_tools_diff,
     VIEW3D_PT_appendage_splitter,
-    VIEW3D_PT_boolean_cutter,
+    VIEW3D_PT_mesh_tools,
 )
 
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
 
+    # Appendage Splitter Properties
     bpy.types.Scene.appendage_split_obj = bpy.props.PointerProperty(
         name="Object to Split",
         type=bpy.types.Object,
@@ -1167,20 +1302,21 @@ def register():
         default="Joined_Collection",
         description="Name assigned to the merged collection mesh",
     )
-    bpy.types.Scene.appendage_export_include_hidden = bpy.props.BoolProperty(
-        name="Include Hidden Objects",
-        default=True,
-        description="Export hidden mesh objects (such as hidden target meshes) alongside visible ones",
+    bpy.types.Scene.appendage_repair_target_obj = bpy.props.PointerProperty(
+        name="Object to Repair",
+        type=bpy.types.Object,
+        poll=filter_mesh_objects,
+        description="Individual mesh object to repair non-manifold edges or Voxel Remesh",
     )
     bpy.types.Scene.appendage_fix_non_manifold = bpy.props.BoolProperty(
         name="Fix Non-Manifold Edges",
-        default=False,
-        description="Iteratively remove wire/multi-face non-manifold edges, weld doubles, and cap simple loops before export",
+        default=True,
+        description="Iteratively remove wire/multi-face non-manifold edges, weld doubles, and cap simple loops",
     )
     bpy.types.Scene.appendage_use_voxel_remesh = bpy.props.BoolProperty(
         name="Voxel Remesh (100% Watertight)",
         default=False,
-        description="Apply a Voxel Remesh modifier to rebuild each mesh into a 100% watertight, zero-non-manifold volume",
+        description="Apply a Voxel Remesh modifier to rebuild the selected mesh into a 100% watertight, zero-non-manifold volume",
     )
     bpy.types.Scene.appendage_voxel_size = bpy.props.FloatProperty(
         name="Voxel Size",
@@ -1191,6 +1327,11 @@ def register():
         precision=4,
         description="Voxel resolution used when Voxel Remesh is enabled (smaller values preserve finer details)",
     )
+    bpy.types.Scene.appendage_export_include_hidden = bpy.props.BoolProperty(
+        name="Include Hidden Objects",
+        default=True,
+        description="Export hidden mesh objects (such as hidden target meshes) alongside visible ones",
+    )
     bpy.types.Scene.appendage_is_working = bpy.props.BoolProperty(
         name="Is Working",
         default=False,
@@ -1199,10 +1340,32 @@ def register():
         name="Status Message",
         default="",
     )
-    bpy.types.Scene.bool_cutter_join_name = bpy.props.StringProperty(
+
+    # Mesh Tools Properties (Join, Scale & Boolean Cutter)
+    bpy.types.Scene.bool_cutter_joined_name = bpy.props.StringProperty(
         name="Name",
         default="Joined_Item",
-        description="Name assigned to the joined mesh moved to the scene root",
+        description="Name assigned to the joined object at the scene root",
+    )
+    bpy.types.Scene.mesh_tools_scale_obj = bpy.props.PointerProperty(
+        name="Item",
+        type=bpy.types.Object,
+        poll=filter_mesh_objects,
+        description="Mesh object to scale uniformly across X, Y, and Z",
+    )
+    bpy.types.Scene.mesh_tools_scale_factor = bpy.props.FloatProperty(
+        name="Scale Factor",
+        default=1.0,
+        min=0.0001,
+        soft_min=0.01,
+        soft_max=100.0,
+        precision=4,
+        description="Multiplier applied equally to X, Y, and Z scale (e.g., 1.05 = +5% larger, 0.95 = 5% smaller)",
+    )
+    bpy.types.Scene.mesh_tools_apply_scale_transform = bpy.props.BoolProperty(
+        name="Apply Scale to Mesh Data",
+        default=True,
+        description="Bake the new scale into the mesh vertices (resets object scale to 1.0, recommended for Boolean cuts and STL export)",
     )
     bpy.types.Scene.bool_cutter_main_obj = bpy.props.PointerProperty(
         name="Main Item",
@@ -1214,7 +1377,7 @@ def register():
         name="Cut Item",
         type=bpy.types.Object,
         poll=filter_mesh_objects,
-        description="Mesh object whose volume will be subtracted from the Main Item",
+        description="Mesh object subtracted from the Main Item",
     )
     bpy.types.Scene.bool_cutter_solver = bpy.props.EnumProperty(
         name="Solver",
@@ -1223,12 +1386,12 @@ def register():
             ('FAST', "Fast", "Faster solver; helpful if Exact leaves artifacts on non-manifold meshes"),
         ],
         default='EXACT',
-        description="Boolean solver algorithm used for the Difference cut",
+        description="Solver algorithm used for the Boolean Difference operation",
     )
     bpy.types.Scene.bool_cutter_hide_cut_obj = bpy.props.BoolProperty(
         name="Hide Cut Item After Cut",
         default=True,
-        description="Automatically hide the Cut Item in the viewport after applying the Boolean cut",
+        description="Automatically hide the Cut Item after subtracting it from the Main Item",
     )
 
 def unregister():
@@ -1245,13 +1408,18 @@ def unregister():
     del bpy.types.Scene.appendage_delete_empty_meshes
     del bpy.types.Scene.appendage_hide_target_after_cut
     del bpy.types.Scene.appendage_joined_col_name
-    del bpy.types.Scene.appendage_export_include_hidden
+    del bpy.types.Scene.appendage_repair_target_obj
     del bpy.types.Scene.appendage_fix_non_manifold
     del bpy.types.Scene.appendage_use_voxel_remesh
     del bpy.types.Scene.appendage_voxel_size
+    del bpy.types.Scene.appendage_export_include_hidden
     del bpy.types.Scene.appendage_is_working
     del bpy.types.Scene.appendage_status_msg
-    del bpy.types.Scene.bool_cutter_join_name
+
+    del bpy.types.Scene.bool_cutter_joined_name
+    del bpy.types.Scene.mesh_tools_scale_obj
+    del bpy.types.Scene.mesh_tools_scale_factor
+    del bpy.types.Scene.mesh_tools_apply_scale_transform
     del bpy.types.Scene.bool_cutter_main_obj
     del bpy.types.Scene.bool_cutter_cut_obj
     del bpy.types.Scene.bool_cutter_solver

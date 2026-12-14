@@ -1,96 +1,82 @@
-# Appendage Splitter
+# Appendage Splitter (Blender Add-on)
 
-A Blender 3D Viewport sidebar add-on designed to streamline splitting multi-part STL meshes, capping open shells into solid volumes, isolating appendages or sub-assemblies, carving overlapping geometry with Difference Boolean operations, repairing non-manifold edges, and batch-exporting watertight STL files.
+**Appendage Splitter** is a Blender Python (`bpy`) add-on designed for multi-part STL preparation, appendage separation, mesh solidification, Boolean carving, uniform scaling, non-manifold repair, and batch STL export.
+
+It adds two dedicated panels to the 3D Viewport sidebar (`N` key):
+1. **Appendage Splitter** — Full multi-part STL splitting, solidification, overlap carving, mesh repair/remeshing, and batch STL export.
+2. **Object Utils** — Quick object-level utilities for joining selected items to the scene root, uniform `X/Y/Z` scaling, and Boolean Difference cuts.
+
+---
 
 ## Features
 
-The add-on adds two tabs to the 3D Viewport sidebar (`View3D > Sidebar (N)`): **Appendage Splitter** and **Boolean cutter**.
-
----
-
-### Tab 1: Appendage Splitter (`View3D > Sidebar (N) > Appendage Splitter`)
-
-Organizes the full STL splitting, carving, and export pipeline into five sequential stages:
+### Tab 1: `Appendage Splitter`
 
 #### 0. Scene Setup
-* **Delete Scene:** Removes all objects, empty collections, and orphaned data blocks from the current scene (with a confirmation dialog).
-* **Load STL:** Imports an `.stl` file (compatible with both Blender 4.1+ and Blender 3.x–4.0), automatically centers origins (`Origin to Geometry`) on imported meshes, assigns single-mesh imports to Step 1, and frames the viewport at **75%**.
-* **Zoom to Selected (75%):** Frames your currently selected objects so they occupy roughly 75% of the active 3D Viewport.
+* **Delete Scene:** Safely clears all objects and recursively removes empty collections (with a confirmation prompt) and purges unused data blocks.
+* **Load STL:** Imports an `.stl` file (compatible with both Blender 4.1+ and Blender 3.x/4.0), centers origins (`Origin to Geometry`) on imported parts, and frames the scene at 75% of the active 3D Viewport.
+* **Zoom to Selected (75%):** Frames your current viewport selection so it fills ~75% of the view window.
 
 #### 1. Prepare Mesh
-* **Make Parts Solid (Cap Holes):** Welds microscopic boundary gaps, caps open boundary loops, and recalculates outward-facing normals on each separated piece so hollow shells become closed solid volumes before downstream Boolean operations.
-* **Split into Loose Parts:** Separates a selected mesh object into individual objects by loose parts (`Separate > By Loose Parts`), applies shell capping when enabled, centers each piece's origin (`Origin to Geometry`), moves all parts into a target collection (defaulting to `main`), and frames the scene at **75%** with live progress indicators.
+* **Split into Loose Parts:** Separates a selected mesh into individual objects by loose parts, centers each part's origin to its geometry, moves all parts into a target collection (defaulting to `main`), and frames the viewport.
+* **Make Parts Solid (Cap Holes):** Enabled by default. Welds microscopic boundary gaps, caps open shell loops, and recalculates outward-facing normals so open shells become closed solid volumes before downstream Boolean cuts.
 
 #### 2. Join Target & Cut
-* **Join & Cut Overlapping:** Combines target preparation and Boolean carving into a single automated step:
-  1. Joins all currently selected mesh pieces into a single target mesh (`Target_Mesh`) and moves it to the root `Scene Collection` at the top of the Outliner tree.
-  2. Detects every mesh object in the chosen collection (including nested sub-collections and parts completely enclosed inside the target via raycasting) that overlaps with the target mesh.
-  3. Applies a **Difference** Boolean modifier (`Exact` or `Fast` solver) to every overlapping object, making shared mesh data single-user first when necessary.
-  4. Automatically deletes empty zero-vertex meshes and hides the target mesh once cutting completes.
+* **Join & Cut Overlapping:** Joins all currently selected target pieces into a single named mesh (default `Target_Mesh`), moves it to the root `Scene Collection`, and detects every mesh in the target collection that intersects or sits completely inside the target volume.
+* **Automated Boolean Difference & Cleanup:** Applies a Difference Boolean modifier (`Exact` or `Fast` solver) to each overlapping part, optionally deletes any zero-vertex empty meshes (`Delete Empty Meshes`), and automatically hides the target mesh (`Hide Target After Cut`).
 
 #### 3. Join Collection
-* **Join Collection:** Merges all remaining mesh pieces in the chosen collection into a single named object (`Joined_Collection`), moves it to the root `Scene Collection` at the top of the Outliner tree, and removes the now-empty collection.
+* **Join Collection:** Merges all meshes in the active collection into a single named mesh (`Joined_Collection`), moves it to the top of the Outliner tree (`Scene Collection`), and deletes the now-empty collection.
 
-#### 4. Export Scene STLs
-* **Export All Objects as STL:** Batch-exports every mesh object in the scene as an individual Binary STL file named `<Object_Name>.stl` using a self-contained pure-Python Binary STL writer.
-* **Include Hidden Objects:** Exports hidden meshes (such as target meshes hidden after Step 2) alongside visible meshes and restores their original visibility states afterward.
-* **Fix Non-Manifold Edges:** Runs an iterative `bmesh` cleanup pass (welding duplicate vertices, dissolving degenerate faces/edges, stripping wire and multi-face non-manifold edges, capping simple boundary loops, and recalculating outward normals) and writes the repaired geometry back to the scene mesh.
-* **Voxel Remesh (100% Watertight):** Applies a `REMESH` modifier in `VOXEL` mode at your chosen **Voxel Size** (default `0.1000`, with a built-in safety floor relative to object dimensions) to rebuild each mesh into a 100% watertight, zero-non-manifold volume before exporting. Reports the exact before-and-after non-manifold edge count in Blender's status bar.
+#### 4. Repair & Remesh Item
+* **Fix Non-Manifold Edges:** Iteratively removes wire edges and multi-face (`> 2`) non-manifold edges, welds microscopic double vertices, caps simple isolated boundary loops, and recalculates outward normals on a single selected mesh.
+* **Voxel Remesh (100% Watertight):** Applies a `VOXEL` Remesh modifier at your chosen **Voxel Size** (with an automatic safety floor to prevent memory exhaustion) to rebuild a mesh into a guaranteed watertight, zero-non-manifold volume.
+
+#### 5. Export Scene STLs
+* **Export All Objects as STL:** Selects each mesh object in the scene individually and writes a Binary STL file named `<Object_Name>.stl` directly to your chosen folder using a self-contained pure-Python STL writer.
+* **Include Hidden Objects:** Exports hidden meshes (such as target meshes hidden after Step 2) alongside visible meshes while preserving their original viewport visibility states.
 
 ---
 
-### Tab 2: Boolean cutter (`View3D > Sidebar (N) > Boolean cutter`)
-
-Provides a standalone two-step utility for quick manual Boolean subtraction between any two meshes:
+### Tab 2: `Object Utils`
 
 #### 1. Join Selected to Root
-* **Join & Move to Root:** Joins all currently selected mesh objects into a single mesh, unlinks it from any collection so it sits directly at the root `Scene Collection` at the top of the Outliner tree, and renames both the object and mesh datablock to your chosen **Name** (defaulting to `Joined_Item`).
+* **Join & Move to Root:** Joins all selected mesh objects into one mesh, assigns a custom name (`Joined_Item`), and links it directly to the root `Scene Collection`.
 
-#### 2. Boolean Difference
-* **Cut Main Item:** Selects your **Main Item** and **Cut Item** via mesh-filtered pickers (with eyedroppers), applies a **Difference** Boolean modifier (`Exact` or `Fast` solver) to subtract the **Cut Item** from the **Main Item**, and optionally hides the **Cut Item** afterward (`Hide Cut Item After Cut`).
+#### 2. Uniform Scale
+* **Apply Uniform Scale:** Scales a chosen mesh object equally along `X`, `Y`, and `Z` by a custom **Scale Factor** (e.g., `1.02` for +2% clearance before a Boolean cut, or `0.5` for 50% size) and optionally bakes the scale directly into the mesh data (`Apply Scale to Mesh Data`).
+
+#### 3. Boolean Difference
+* **Cut Main Item:** Subtracts a chosen **Cut Item** from a **Main Item** using a Boolean Difference modifier (`Exact` or `Fast` solver) and optionally hides the Cut Item afterward.
 
 ---
 
 ## Requirements
 
-* **Blender 3.0 or newer** (tested on Blender 3.x and Blender 4.x)
-* No external Python dependencies required
+* **Blender 3.0 or newer** (tested on Blender 3.x and Blender 4.x).
+* No third-party Python dependencies required.
 
 ---
 
 ## Installation & Auto-Load Setup
 
-1. Download `appendage_splitter.py` (or `appendage_splitter-v5.py`) to your computer.
+1. Download `appendage_splitter.py` to a permanent folder on your computer.
 2. Open Blender and navigate to **Edit > Preferences > Add-ons**.
 3. Install the script:
-   * **Blender 4.2 and newer:** Click the **down-arrow icon (`⌄`)** in the top-right corner of the Add-ons panel and select **Install from Disk...**
-   * **Blender 4.1 and older:** Click the **Install...** button at the top of the Preferences window.
-4. Select the `.py` file and click **Install Add-on**.
+   * **Blender 4.2 and newer:** Click the **down-arrow (`⌄`)** in the top-right corner of the Add-ons panel and choose **Install from Disk...**
+   * **Blender 4.1 and older:** Click **Install...** at the top of the Preferences window.
+4. Select `appendage_splitter.py` and click **Install Add-on**.
 5. Enable the checkbox next to **Object: Appendage Splitter**.
-6. Click the **menu icon (`≡`)** in the bottom-left corner of Preferences and select **Save Preferences** so the add-on loads automatically every time Blender starts.
+6. Click the **menu icon (`≡`)** in the bottom-left corner of Preferences and select **Save Preferences** so the add-on auto-loads every time Blender starts.
 
 ---
 
 ## Typical Workflow
 
 1. Open the 3D Viewport sidebar by pressing **`N`** and select the **Appendage Splitter** tab.
-2. In **0. Scene Setup**, click **Delete Scene** to clear default objects, then click **Load STL** to import your model.
-3. In **1. Prepare Mesh**, ensure **Make Parts Solid (Cap Holes)** is checked and click **Split into Loose Parts** to separate all disconnected pieces into the `main` collection as solid volumes.
-4. In the 3D Viewport, select the specific pieces you want to isolate as your appendage/target (use **Zoom to Selected (75%)** as needed).
-5. In **2. Join Target & Cut**, set your **Target Name** and click **Join & Cut Overlapping**. The target pieces are joined at the top of the Outliner, subtracted from overlapping parts in `main`, and automatically hidden.
-6. In **3. Join Collection**, enter a **Joined Name** and click **Join Collection** to merge the remaining body pieces into a single object at the top of the Outliner.
-7. *(Optional)* Switch to the **Boolean cutter** tab if you need to join additional parts to the scene root or subtract a specific **Cut Item** from a **Main Item**.
-8. In **4. Export Scene STLs**, enable **Voxel Remesh (100% Watertight)** (and adjust **Voxel Size** if needed) or **Fix Non-Manifold Edges**, then click **Export All Objects as STL** to save each object to your chosen folder.
-
----
-
-## Notes on Overwriting & Mesh Repair
-
-* **File Overwriting:** Exporting into a folder that already contains `.stl` files matching your Blender object names will overwrite those existing files. Duplicate object names within the same export batch are automatically suffixed (`_1`, `_2`, etc.).
-* **Choosing Between Repair Modes:**
-  * Use **Fix Non-Manifold Edges** when you want to preserve exact original triangle topology while cleaning up minor Boolean artifacts.
-  * Use **Voxel Remesh (100% Watertight)** when preparing complex Boolean-cut meshes for 3D printing slicers where zero non-manifold edges are required. Smaller voxel sizes preserve finer surface details at the cost of higher polygon counts and longer processing time.
-
-## License
-
-This project is licensed under the GNU General Public License v3.0 (GPL-3.0), matching Blender's add-on licensing standard.
+2. In **0. Scene Setup**, click **Delete Scene** to clear the workspace, then click **Load STL** to import your model.
+3. In **1. Prepare Mesh**, keep **Make Parts Solid (Cap Holes)** checked and click **Split into Loose Parts** to separate the model into the `main` collection.
+4. Select the appendage parts you want to separate in the viewport, enter a **Target Name** in **2. Join Target & Cut**, and click **Join & Cut Overlapping**.
+5. In **3. Join Collection**, click **Join Collection** to merge the remaining body parts into a single root object.
+6. *(Optional)* Switch to the **Object Utils** tab to uniformly scale a part for tolerance/clearance or perform additional Boolean Difference cuts, and use **4. Repair & Remesh Item** on any mesh that needs non-manifold cleanup or voxel remeshing.
+7. In **5. Export Scene STLs**, click **Export All Objects as STL** and choose an output folder to save each object as its own `.stl` file.
