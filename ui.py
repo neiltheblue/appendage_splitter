@@ -109,13 +109,13 @@ class VIEW3D_PT_appendage_splitter(bpy.types.Panel):
 
 
 class VIEW3D_PT_mesh_tools(bpy.types.Panel):
-    """Creates the Mesh Tools Panel (Join, Uniform Scale & Boolean Cutter) in the 3D Viewport N-Panel"""
+    """Creates the Splitter Tools Panel (Join, Uniform Scale & Boolean Cutter) in the 3D Viewport N-Panel"""
 
-    bl_label = "Mesh Tools"
+    bl_label = "Splitter Tools"
     bl_idname = "VIEW3D_PT_mesh_tools"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = 'Mesh Tools'
+    bl_category = 'Splitter Tools'
 
     def draw(self, context):
         layout = self.layout
@@ -128,6 +128,13 @@ class VIEW3D_PT_mesh_tools(bpy.types.Panel):
                 text=scene.appendage_status_msg or "Working...",
                 icon='SORTTIME',
             )
+
+        # --- Quick View ---
+        row_zoom = layout.row()
+        row_zoom.scale_y = 1.15
+        row_zoom.operator("object.appendage_zoom_selected", icon='VIEW_ZOOM')
+
+        layout.separator()
 
         # --- SECTION 1: Join Selected to Root ---
         box_join = layout.box()
@@ -180,6 +187,54 @@ class VIEW3D_PT_mesh_tools(bpy.types.Panel):
         btn_text = "Working..." if scene.appendage_is_working else "Cut Main Item"
         row_btn.operator("object.mesh_tools_apply_diff", text=btn_text, icon='SELECT_SUBTRACT')
 
+
+
+        layout.separator()
+
+        # --- SECTION 4: Plane Cut & Split ---
+        box_plane = layout.box()
+        box_plane.label(text="4. Plane Cut & Split", icon='MOD_SOLIDIFY')
+
+        col_plane = box_plane.column(align=True)
+        col_plane.prop(scene, "plane_cut_target_obj", text="Target Item")
+        col_plane.prop(scene, "plane_cut_plane_obj", text="Cutter Plane")
+
+        row_spawn = box_plane.row()
+        row_spawn.scale_y = 1.2
+        row_spawn.operator("object.splitter_spawn_cutter_plane", icon='MESH_PLANE')
+
+        row_deform = box_plane.row(align=True)
+        row_deform.scale_y = 1.2
+        is_sculpting = (
+            context.mode == 'SCULPT'
+            and scene.plane_cut_plane_obj is not None
+            and context.view_layer.objects.active == scene.plane_cut_plane_obj
+        )
+        is_editing = (
+            context.mode == 'EDIT_MESH'
+            and scene.plane_cut_plane_obj is not None
+            and context.view_layer.objects.active == scene.plane_cut_plane_obj
+        )
+        row_deform.operator(
+            "object.splitter_toggle_sculpt_plane",
+            text="Done Sculpting" if is_sculpting else "Push / Sculpt Plane",
+            icon='SCULPTMODE_HLT',
+            depress=is_sculpting,
+        )
+        row_deform.operator(
+            "object.splitter_toggle_edit_plane",
+            text="Done Editing" if is_editing else "Edit / Fold Plane",
+            icon='EDITMODE_HLT',
+            depress=is_editing,
+        )
+
+        box_plane.prop(scene, "plane_cut_cap_holes", text="Cap Cut Faces (Solid)")
+        box_plane.prop(scene, "plane_cut_delete_plane", text="Delete Cutter Plane After Cut")
+
+        row_slice = box_plane.row()
+        row_slice.scale_y = 1.3
+        btn_slice_text = "Working..." if scene.appendage_is_working else "Slice & Split at Plane"
+        row_slice.operator("object.splitter_slice_at_plane", text=btn_slice_text, icon='SCULPTMODE_HLT')
 
 classes = (
     VIEW3D_PT_appendage_splitter,

@@ -1,3 +1,4 @@
+from mathutils import Vector
 import os
 import bpy
 import bmesh
@@ -761,6 +762,335 @@ class OBJECT_OT_mesh_tools_diff(bpy.types.Operator):
             scene.appendage_status_msg = ""
 
 
+
+class OBJECT_OT_spawn_cutter_plane(bpy.types.Operator):
+    """Spawns a movable, rotatable cutter plane sized to the target mesh"""
+    bl_idname = "object.splitter_spawn_cutter_plane"
+    bl_label = "Spawn Cutter Plane"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        scene = context.scene
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        target = scene.plane_cut_target_obj
+        if target is None:
+            selected_meshes = [o for o in context.selected_objects if o.type == 'MESH']
+            if selected_meshes:
+                target = selected_meshes[0]
+                scene.plane_cut_target_obj = target
+
+        if target is not None:
+            bbox_corners = [target.matrix_world @ Vector(corner) for corner in target.bound_box]
+            center = sum(bbox_corners, Vector((0.0, 0.0, 0.0))) / 8.0
+            max_dim = max(target.dimensions.x, target.dimensions.y, target.dimensions.z)
+            plane_size = max(max_dim * 1.4, 1.0)
+        else:
+            center = scene.cursor.location.copy()
+            plane_size = 10.0
+
+        # Remove old cutter plane if re-spawning
+        old_plane = scene.plane_cut_plane_obj
+        if old_plane is not None and old_plane.name in bpy.data.objects:
+            old_mesh = old_plane.data
+            bpy.data.objects.remove(old_plane, do_unlink=True)
+            if old_mesh and old_mesh.users == 0:
+                bpy.data.meshes.remove(old_mesh)
+
+        bpy.ops.mesh.primitive_plane_add(size=plane_size, location=center)
+        plane_obj = context.view_layer.objects.active
+        plane_obj.name = "Splitter_Cutter_Plane"
+
+        # Subdivide plane directly via BMesh so bends and folds curve smoothly
+        bm_plane = bmesh.new()
+        bm_plane.from_mesh(plane_obj.data)
+        bmesh.ops.subdivide_edges(
+            bm_plane,
+            edges=bm_plane.edges[:],
+            cuts=32,
+            use_grid_fill=True,
+        )
+        bm_plane.to_mesh(plane_obj.data)
+        plane_obj.data.update()
+        bm_plane.free()
+
+        plane_obj.display_type = 'SOLID'
+        plane_obj.show_wire = True
+        plane_obj.color = (1.0, 0.25, 0.65, 0.55)
+
+        mat_name = "Splitter_Cutter_Pink_Mat"
+        mat = bpy.data.materials.get(mat_name)
+        if mat is None:
+            mat = bpy.data.materials.new(name=mat_name)
+        mat.diffuse_color = (1.0, 0.25, 0.65, 0.55)
+        mat.use_nodes = True
+        if mat.node_tree:
+            bsdf = mat.node_tree.nodes.get("Principled BSDF")
+            if bsdf:
+                bsdf.inputs["Base Color"].default_value = (1.0, 0.25, 0.65, 1.0)
+                if "Alpha" in bsdf.inputs:
+                    bsdf.inputs["Alpha"].default_value = 0.55
+        if hasattr(mat, "blend_method"):
+            mat.blend_method = 'BLEND'
+        plane_obj.data.materials.clear()
+        plane_obj.data.materials.append(mat)
+        move_object_to_scene_root(plane_obj)
+
+        scene.plane_cut_plane_obj = plane_obj
+        self.report({'INFO'}, "Spawned Cutter Plane. Use G (Move) and R (Rotate) to position it.")
+        return {'FINISHED'}
+
+
+class OBJECT_OT_slice_at_plane(bpy.types.Operator):
+    """Slices the Target Item strictly within the boundary of the Cutter Plane, caps holes, and separates loose parts"""
+    bl_idname = "object.splitter_slice_at_plane"
+    bl_label = "Slice & Split at Plane"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        scene = context.scene
+        t = scene.plane_cut_target_obj
+        p = scene.plane_cut_plane_obj
+        return (
+            t is not None
+            and p is not None
+            and t != p
+            and t.type == 'MESH'
+            and p.type == 'MESH'
+            and not scene.appendage_is_working
+        )
+
+    def _cleanup_cutter_plane(self, scene, plane):
+        """Removes the cutter plane object, its mesh datablock, and unused pink cutter material."""
+        if plane is not None and plane.name in bpy.data.objects:
+            plane_mesh = plane.data
+            bpy.data.objects.remove(plane, do_unlink=True)
+            if plane_mesh and plane_mesh.users == 0:
+                bpy.data.meshes.remove(plane_mesh)
+        mat = bpy.data.materials.get("Splitter_Cutter_Pink_Mat")
+        if mat and mat.users == 0:
+            bpy.data.materials.remove(mat)
+        scene.plane_cut_plane_obj = None
+
+    def execute(self, context):
+        scene = context.scene
+        wm = context.window_manager
+        target = scene.plane_cut_target_obj
+        plane = scene.plane_cut_plane_obj
+        cap_holes = scene.plane_cut_cap_holes
+        delete_plane = scene.plane_cut_delete_plane
+
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        scene.appendage_is_working = True
+        wm.progress_begin(0.0, 1.0)
+
+        slab_mesh = None
+        slab_obj = None
+
+        try:
+            update_ui_progress(context, wm, f"Preparing cutter slab for '{target.name}'...", 0.15)
+
+            max_dim = max(target.dimensions.x, target.dimensions.y, target.dimensions.z)
+            kerf_thickness = max(max_dim * 0.0005, 1e-4)
+
+            depsgraph = context.evaluated_depsgraph_get()
+            eval_plane = plane.evaluated_get(depsgraph)
+            slab_mesh = bpy.data.meshes.new_from_object(eval_plane)
+            slab_obj = bpy.data.objects.new("Splitter_Temp_Cutter_Slab", slab_mesh)
+            slab_obj.matrix_world = plane.matrix_world.copy()
+            scene.collection.objects.link(slab_obj)
+
+            solid_mod = slab_obj.modifiers.new(name="Cutter_Kerf", type='SOLIDIFY')
+            solid_mod.thickness = kerf_thickness
+            solid_mod.offset = 0.0
+
+            bpy.ops.object.select_all(action='DESELECT')
+            slab_obj.select_set(True)
+            context.view_layer.objects.active = slab_obj
+            bpy.ops.object.modifier_apply(modifier=solid_mod.name)
+
+            if target.hide_viewport:
+                target.hide_viewport = False
+            if target.hide_get():
+                target.hide_set(False)
+            if target.data.users > 1:
+                target.data = target.data.copy()
+
+            update_ui_progress(context, wm, f"Slicing '{target.name}' along cutter plane...", 0.40)
+
+            bpy.ops.object.select_all(action='DESELECT')
+            target.select_set(True)
+            context.view_layer.objects.active = target
+
+            bool_mod = target.modifiers.new(name="Plane_Bounded_Cut", type='BOOLEAN')
+            bool_mod.operation = 'DIFFERENCE'
+            bool_mod.object = slab_obj
+            bool_mod.solver = 'EXACT'
+
+            try:
+                bpy.ops.object.modifier_apply(modifier=bool_mod.name)
+            except RuntimeError:
+                target.modifiers.remove(bool_mod)
+                bool_mod = target.modifiers.new(name="Plane_Bounded_Cut_Fast", type='BOOLEAN')
+                bool_mod.operation = 'DIFFERENCE'
+                bool_mod.object = slab_obj
+                bool_mod.solver = 'FAST'
+                bpy.ops.object.modifier_apply(modifier=bool_mod.name)
+
+            # Remove temporary solidified slab immediately
+            if slab_obj.name in bpy.data.objects:
+                bpy.data.objects.remove(slab_obj, do_unlink=True)
+            if slab_mesh and slab_mesh.users == 0:
+                bpy.data.meshes.remove(slab_mesh)
+            slab_obj = None
+            slab_mesh = None
+
+            update_ui_progress(context, wm, "Separating sliced parts...", 0.65)
+
+            base_name = target.name
+            bpy.ops.object.select_all(action='DESELECT')
+            target.select_set(True)
+            context.view_layer.objects.active = target
+
+            bpy.ops.object.mode_set(mode='EDIT')
+            bpy.ops.mesh.select_all(action='SELECT')
+            bpy.ops.mesh.separate(type='LOOSE')
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+            split_parts = [o for o in context.selected_objects if o.type == 'MESH']
+
+            if len(split_parts) < 2:
+                if delete_plane:
+                    self._cleanup_cutter_plane(scene, plane)
+                self.report(
+                    {'WARNING'},
+                    "Cut did not separate the mesh into two pieces. Ensure the pink plane completely covers the cross-section you want to sever.",
+                )
+                return {'CANCELLED'}
+
+            total_parts = len(split_parts)
+            for idx, part in enumerate(split_parts):
+                frac = 0.70 + 0.22 * (idx / max(1, total_parts))
+                update_ui_progress(context, wm, f"Capping & finalizing part {idx + 1}/{total_parts}...", frac)
+                if part.data.users > 1:
+                    part.data = part.data.copy()
+                if cap_holes:
+                    solidify_open_shell_mesh(part.data)
+                suffix = "PartA" if idx == 0 else ("PartB" if idx == 1 else f"Part{idx + 1}")
+                part.name = f"{base_name}_{suffix}"
+                if part.data:
+                    part.data.name = part.name
+
+            update_ui_progress(context, wm, "Centering origins...", 0.95)
+            bpy.ops.object.select_all(action='DESELECT')
+            for part in split_parts:
+                part.select_set(True)
+            context.view_layer.objects.active = split_parts[0]
+            bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='MEDIAN')
+
+            scene.plane_cut_target_obj = None
+
+            if delete_plane:
+                self._cleanup_cutter_plane(scene, plane)
+
+            self.report({'INFO'}, f"Sliced within cutter bounds into {len(split_parts)} part(s).")
+            return {'FINISHED'}
+
+        except Exception as e:
+            self.report({'ERROR'}, f"Plane slice failed: {e}")
+            return {'CANCELLED'}
+        finally:
+            if slab_obj is not None and slab_obj.name in bpy.data.objects:
+                bpy.data.objects.remove(slab_obj, do_unlink=True)
+            if slab_mesh is not None and slab_mesh.users == 0:
+                bpy.data.meshes.remove(slab_mesh)
+            wm.progress_end()
+            scene.appendage_is_working = False
+            scene.appendage_status_msg = ""
+
+class OBJECT_OT_toggle_sculpt_cutter_plane(bpy.types.Operator):
+    """Switches directly into Sculpt Mode (Grab brush) on the Cutter Plane so you can push and pull it into shape"""
+    bl_idname = "object.splitter_toggle_sculpt_plane"
+    bl_label = "Push / Sculpt Plane"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        p = context.scene.plane_cut_plane_obj
+        return p is not None and p.name in bpy.data.objects and p.type == 'MESH'
+
+    def execute(self, context):
+        plane = context.scene.plane_cut_plane_obj
+
+        if context.mode == 'SCULPT' and context.view_layer.objects.active == plane:
+            bpy.ops.object.mode_set(mode='OBJECT')
+            self.report({'INFO'}, "Returned to Object Mode. Ready to slice!")
+            return {'FINISHED'}
+
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        if plane.hide_viewport:
+            plane.hide_viewport = False
+        if plane.hide_get():
+            plane.hide_set(False)
+
+        bpy.ops.object.select_all(action='DESELECT')
+        plane.select_set(True)
+        context.view_layer.objects.active = plane
+
+        bpy.ops.object.mode_set(mode='SCULPT')
+        try:
+            bpy.ops.wm.tool_set_by_id(name="builtin_brush.Grab")
+        except Exception:
+            pass
+
+        self.report({'INFO'}, "Sculpt Mode active: drag to push/pull plane (F = brush size). Click button again or Slice when done.")
+        return {'FINISHED'}
+
+class OBJECT_OT_toggle_edit_cutter_plane(bpy.types.Operator):
+    """Switches directly into Edit Mode with Proportional Editing enabled on the Cutter Plane"""
+    bl_idname = "object.splitter_toggle_edit_plane"
+    bl_label = "Edit / Fold Plane"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        p = context.scene.plane_cut_plane_obj
+        return p is not None and p.name in bpy.data.objects and p.type == 'MESH'
+
+    def execute(self, context):
+        plane = context.scene.plane_cut_plane_obj
+
+        if context.mode == 'EDIT_MESH' and context.view_layer.objects.active == plane:
+            bpy.ops.object.mode_set(mode='OBJECT')
+            self.report({'INFO'}, "Returned to Object Mode. Ready to slice!")
+            return {'FINISHED'}
+
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        if plane.hide_viewport:
+            plane.hide_viewport = False
+        if plane.hide_get():
+            plane.hide_set(False)
+
+        bpy.ops.object.select_all(action='DESELECT')
+        plane.select_set(True)
+        context.view_layer.objects.active = plane
+
+        bpy.ops.object.mode_set(mode='EDIT')
+        context.scene.tool_settings.use_proportional_edit = True
+        bpy.ops.mesh.select_mode(type='VERT')
+        bpy.ops.mesh.select_all(action='DESELECT')
+
+        self.report({'INFO'}, "Edit Mode + Proportional Editing active: select a point/edge and press G (scroll wheel = radius).")
+        return {'FINISHED'}
+
 classes = (
     OBJECT_OT_delete_scene,
     OBJECT_OT_load_stl,
@@ -773,6 +1103,10 @@ classes = (
     OBJECT_OT_mesh_tools_join_root,
     OBJECT_OT_mesh_tools_uniform_scale,
     OBJECT_OT_mesh_tools_diff,
+    OBJECT_OT_spawn_cutter_plane,
+    OBJECT_OT_toggle_sculpt_cutter_plane,
+    OBJECT_OT_toggle_edit_cutter_plane,
+    OBJECT_OT_slice_at_plane,
 )
 
 

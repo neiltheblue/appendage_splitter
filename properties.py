@@ -2,6 +2,7 @@ import bpy
 from .utils import filter_mesh_objects
 
 
+
 def register():
     # Appendage Splitter Properties
     bpy.types.Scene.appendage_split_obj = bpy.props.PointerProperty(
@@ -152,6 +153,31 @@ def register():
     )
 
 
+
+    # Plane Cut Properties
+    bpy.types.Scene.plane_cut_target_obj = bpy.props.PointerProperty(
+        name="Target Item",
+        type=bpy.types.Object,
+        poll=filter_mesh_objects,
+        description="Mesh object to slice along the cutter plane",
+    )
+    bpy.types.Scene.plane_cut_plane_obj = bpy.props.PointerProperty(
+        name="Cutter Plane",
+        type=bpy.types.Object,
+        poll=filter_mesh_objects,
+        description="Plane object defining the slice position and angle",
+    )
+    bpy.types.Scene.plane_cut_cap_holes = bpy.props.BoolProperty(
+        name="Cap Cut Faces (Solid)",
+        default=True,
+        description="Automatically seal both sliced ends into closed watertight solids",
+    )
+    bpy.types.Scene.plane_cut_delete_plane = bpy.props.BoolProperty(
+        name="Delete Cutter Plane After Cut",
+        default=True,
+        description="Remove the temporary cutter plane object after slicing",
+    )
+
 def unregister():
     del bpy.types.Scene.appendage_split_obj
     del bpy.types.Scene.appendage_prep_col_name
@@ -179,3 +205,8 @@ def unregister():
     del bpy.types.Scene.bool_cutter_cut_obj
     del bpy.types.Scene.bool_cutter_solver
     del bpy.types.Scene.bool_cutter_hide_cut_obj
+
+    del bpy.types.Scene.plane_cut_target_obj
+    del bpy.types.Scene.plane_cut_plane_obj
+    del bpy.types.Scene.plane_cut_cap_holes
+    del bpy.types.Scene.plane_cut_delete_plane
