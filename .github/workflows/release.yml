@@ -1,4 +1,4 @@
-name: Build & Release Extension
+name: Validate, Build & Release Extension
 
 on:
   push:
@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+env:
+  BLENDER_VERSION: "4.2.15"
+  BLENDER_MAJOR_MINOR: "4.2"
+
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
@@ -16,10 +20,44 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build extension zip
+      - name: Cache Blender
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: ~/blender
+          key: blender-${{ env.BLENDER_VERSION }}-linux-x64
+
+      - name: Install Blender
+        if: steps.cache-blender.outputs.cache-hit != 'true'
         run: |
-          zip -r appendage_splitter.zip . \
-            -x "*.git*" "*.github*" "*.zed*" "*__pycache__*" "*.pyc" "*.venv*" "pyrightconfig.json" "build_addon.sh" "*.zip"
+          mkdir -p ~/blender
+          curl -fL "https://blender.org{BLENDER_MAJOR_MINOR}/blender-${BLENDER_VERSION}-linux-x64.tar.xz" -o /tmp/blender.tar.xz
+          tar -xJf /tmp/blender.tar.xz -C ~/blender --strip-components=1
+          rm /tmp/blender.tar.xz
+
+      - name: Stage clean extension directory
+        run: |
+          mkdir -p /tmp/ext_src
+          rsync -av --progress . /tmp/ext_src/ \
+            --exclude ".git" \
+            --exclude ".github" \
+            --exclude ".zed" \
+            --exclude ".venv" \
+            --exclude "__pycache__" \
+            --exclude "*.pyc" \
+            --exclude "pyrightconfig.json" \
+            --exclude "build_addon.sh" \
+            --exclude "*.zip"
+
+      - name: Validate manifest
+        run: |
+          ~/blender/blender --command extension validate /tmp/ext_src
+
+      - name: Build extension package
+        run: |
+          ~/blender/blender --command extension build \
+            --source-dir /tmp/ext_src \
+            --output-filepath ./appendage_splitter.zip
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
