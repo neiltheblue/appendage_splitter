@@ -1,0 +1,20 @@
+schema_version = "1.0.0"
+
+id = "appendage_splitter"
+version = "2.3.4"
+name = "Appendage Splitter"
+tagline = "Splits STL meshes, caps open shells, carves overlapping appendages via Booleans, and exports STLs"
+maintainer = "neiltheblue"
+type = "add-on"
+website = "https://github.com"
+
+tags = ["Object", "Mesh", "Import-Export"]
+
+blender_version_min = "4.2.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+[permissions]
+files = "Import and export STL files from/to disk"
