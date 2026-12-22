@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  BLENDER_VERSION: "4.2.15"
+  BLENDER_VERSION: "4.2.11"
   BLENDER_MAJOR_MINOR: "4.2"
 
 jobs:
@@ -31,9 +31,11 @@ jobs:
         if: steps.cache-blender.outputs.cache-hit != 'true'
         run: |
           mkdir -p ~/blender
-          curl -fL "https://blender.org{BLENDER_MAJOR_MINOR}/blender-${BLENDER_VERSION}-linux-x64.tar.xz" -o /tmp/blender.tar.xz
+          URL="https://blender.org{BLENDER_MAJOR_MINOR}/blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+          echo "Downloading $URL"
+          curl -fSL --retry 3 "$URL" -o /tmp/blender.tar.xz
           tar -xJf /tmp/blender.tar.xz -C ~/blender --strip-components=1
-          rm /tmp/blender.tar.xz
+          rm -f /tmp/blender.tar.xz
 
       - name: Stage clean extension directory
         run: |
@@ -47,6 +49,8 @@ jobs:
             --exclude "*.pyc" \
             --exclude "pyrightconfig.json" \
             --exclude "build_addon.sh" \
+            --exclude "update_and_reload.sh" \
+            --exclude "appendage_splitter.py" \
             --exclude "*.zip"
 
       - name: Validate manifest
