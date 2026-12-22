@@ -236,6 +236,19 @@ class VIEW3D_PT_mesh_tools(bpy.types.Panel):
         btn_slice_text = "Working..." if scene.appendage_is_working else "Slice & Split at Plane"
         row_slice.operator("object.splitter_slice_at_plane", text=btn_slice_text, icon='SCULPTMODE_HLT')
 
+        layout.separator()
+
+        # --- SECTION 5: Split Along Selected Loop ---
+        box_loop = layout.box()
+        box_loop.label(text="5. Split Along Selected Loop", icon='EDGESEL')
+        box_loop.label(text="Select a closed edge loop in Edit Mode:", icon='INFO')
+        box_loop.prop(scene, "plane_cut_cap_holes", text="Cap Cut Faces (Solid)")
+
+        row_loop = box_loop.row()
+        row_loop.scale_y = 1.3
+        btn_loop_text = "Working..." if scene.appendage_is_working else "Split & Cap Selected Loop"
+        row_loop.operator("object.splitter_split_selected_loop", text=btn_loop_text, icon='MOD_EDGESPLIT')
+
 classes = (
     VIEW3D_PT_appendage_splitter,
     VIEW3D_PT_mesh_tools,

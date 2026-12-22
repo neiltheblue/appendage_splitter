@@ -1091,6 +1091,85 @@ class OBJECT_OT_toggle_edit_cutter_plane(bpy.types.Operator):
         self.report({'INFO'}, "Edit Mode + Proportional Editing active: select a point/edge and press G (scroll wheel = radius).")
         return {'FINISHED'}
 
+class OBJECT_OT_split_along_selected_loop(bpy.types.Operator):
+    """Splits the active Edit Mode mesh along the selected edge loop, separates both halves, and caps open holes"""
+    bl_idname = "object.splitter_split_selected_loop"
+    bl_label = "Split & Cap Selected Loop"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.view_layer.objects.active
+        return (
+            context.mode == 'EDIT_MESH'
+            and obj is not None
+            and obj.type == 'MESH'
+            and not context.scene.appendage_is_working
+        )
+
+    def execute(self, context):
+        scene = context.scene
+        wm = context.window_manager
+        obj = context.view_layer.objects.active
+        cap_holes = scene.plane_cut_cap_holes
+
+        bm = bmesh.from_edit_mesh(obj.data)
+        selected_edges = [e for e in bm.edges if e.select]
+
+        if len(selected_edges) < 3:
+            self.report({'WARNING'}, "Select a closed loop of at least 3 edges in Edit Mode first.")
+            return {'CANCELLED'}
+
+        scene.appendage_is_working = True
+        wm.progress_begin(0.0, 1.0)
+
+        try:
+            update_ui_progress(context, wm, "Splitting mesh along selected edge loop...", 0.25)
+            bmesh.ops.split_edges(bm, edges=selected_edges)
+            bmesh.update_edit_mesh(obj.data)
+
+            update_ui_progress(context, wm, "Separating disconnected parts...", 0.50)
+            base_name = obj.name
+            bpy.ops.mesh.select_all(action='SELECT')
+            bpy.ops.mesh.separate(type='LOOSE')
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+            split_parts = [o for o in context.selected_objects if o.type == 'MESH']
+
+            if len(split_parts) < 2:
+                self.report(
+                    {'WARNING'},
+                    "Edge selection did not form a complete closed ring around the mesh. Ensure the loop connects all the way around.",
+                )
+                return {'CANCELLED'}
+
+            total_parts = len(split_parts)
+            for idx, part in enumerate(split_parts):
+                frac = 0.55 + 0.35 * (idx / max(1, total_parts))
+                update_ui_progress(context, wm, f"Capping & finalizing part {idx + 1}/{total_parts}...", frac)
+                if part.data.users > 1:
+                    part.data = part.data.copy()
+                if cap_holes:
+                    solidify_open_shell_mesh(part.data)
+                suffix = "LoopPartA" if idx == 0 else ("LoopPartB" if idx == 1 else f"LoopPart{idx + 1}")
+                part.name = f"{base_name}_{suffix}"
+                if part.data:
+                    part.data.name = part.name
+
+            update_ui_progress(context, wm, "Centering origins...", 0.95)
+            bpy.ops.object.select_all(action='DESELECT')
+            for part in split_parts:
+                part.select_set(True)
+            context.view_layer.objects.active = split_parts[0]
+            bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='MEDIAN')
+
+            self.report({'INFO'}, f"Split along selected loop into {len(split_parts)} solid part(s).")
+            return {'FINISHED'}
+        finally:
+            wm.progress_end()
+            scene.appendage_is_working = False
+            scene.appendage_status_msg = ""
+
 classes = (
     OBJECT_OT_delete_scene,
     OBJECT_OT_load_stl,
@@ -1107,6 +1186,7 @@ classes = (
     OBJECT_OT_toggle_sculpt_cutter_plane,
     OBJECT_OT_toggle_edit_cutter_plane,
     OBJECT_OT_slice_at_plane,
+    OBJECT_OT_split_along_selected_loop,
 )
 
 
