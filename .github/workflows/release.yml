@@ -31,9 +31,10 @@ jobs:
         if: steps.cache-blender.outputs.cache-hit != 'true'
         run: |
           mkdir -p ~/blender
-          URL="https://blender.org{BLENDER_MAJOR_MINOR}/blender-${BLENDER_VERSION}-linux-x64.tar.xz"
-          echo "Downloading $URL"
-          curl -fSL --retry 3 "$URL" -o /tmp/blender.tar.xz
+          BASE_URL="https://blender.org{BLENDER_MAJOR_MINOR}"
+          FILE_NAME="blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+          echo "Downloading ${BASE_URL}/${FILE_NAME}"
+          curl -fSL --retry 3 "${BASE_URL}/${FILE_NAME}" -o /tmp/blender.tar.xz
           tar -xJf /tmp/blender.tar.xz -C ~/blender --strip-components=1
           rm -f /tmp/blender.tar.xz
 

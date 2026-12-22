@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Appendage Splitter",
     "author": "neiltheblue",
-    "version": (2, 3, 1),
+    "version": (2, 3, 2),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar (N) > Appendage Splitter / Splitter Tools",
     "description": "Splits STL meshes, caps open shells into solid parts, carves overlapping appendages via Boolean cuts, and exports STLs",
